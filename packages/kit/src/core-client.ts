@@ -239,6 +239,7 @@ import type {
   VoiceToken,
   Whoami,
 } from "./api";
+import { readBot, readBotList, readBotRunCard, readBotRuns, readBotSession, readBotSessionDetail, type CreateBotBody } from "./bots";
 import { Etags, needsIfMatch, readPathOf } from "./if-match";
 import type { SearchQuery, SearchResponse } from "./search";
 
@@ -696,6 +697,24 @@ export function createCoreClient(options: CoreClientOptions) {
      * operation this client has no method for.
      */
     request: call,
+    /** `GET /v1/bots`. A bot with an empty id is dropped. */
+    bots: async () => readBotList(await call<unknown>("GET", "/v1/bots")),
+    /** `POST /v1/bots`. Null when the answer has no id. */
+    createBot: async (body: CreateBotBody) => readBot(await call<unknown>("POST", "/v1/bots", body)),
+    /** `POST /v1/bots/{id}/pause`, with no body, as desktop sends it. Gateway answers with the bot. Null when it has no id. */
+    pauseBot: async (id: string) => readBot(await call<unknown>("POST", `/v1/bots/${encodeURIComponent(id)}/pause`)),
+    /** `POST /v1/bots/{id}/resume`, with no body, as desktop sends it. Gateway answers with the bot. Null when it has no id. */
+    resumeBot: async (id: string) => readBot(await call<unknown>("POST", `/v1/bots/${encodeURIComponent(id)}/resume`)),
+    /** `GET /v1/bots/{id}/runs`, with no query. */
+    botRuns: async (id: string) => readBotRuns(await call<unknown>("GET", `/v1/bots/${encodeURIComponent(id)}/runs`)),
+    /** `POST /v1/bots/{id}/sessions`. The body is empty. The answer is that session. */
+    openBotSession: async (id: string) => readBotSession(await call<unknown>("POST", `/v1/bots/${encodeURIComponent(id)}/sessions`, {})),
+    /** `GET /v1/bots/{id}/sessions/{sessionId}`. A card with an empty id is dropped. */
+    botSession: async (id: string, sessionId: string) =>
+      readBotSessionDetail(await call<unknown>("GET", `/v1/bots/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}`)),
+    /** `POST /v1/bots/{id}/sessions/{sessionId}/messages` with `{ "text" }`. An empty card id reads as null. */
+    sendBotSessionMessage: async (id: string, sessionId: string, text: string) =>
+      readBotRunCard(await call<unknown>("POST", `/v1/bots/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}/messages`, { text })),
     apps: () => call<AppList>("GET", "/v1/apps"),
     app: (id: string) => call<App>("GET", `/v1/apps/${encodeURIComponent(id)}`),
     setAppCap: (id: string, body: SetAppCapRequest) => call<App>("PUT", `/v1/apps/${encodeURIComponent(id)}/cap`, body),
