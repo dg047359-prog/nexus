@@ -26,6 +26,26 @@ export interface BotListItem {
   avatar: string | null;
   paused: boolean;
   pausedReason: BotPausedReason | null;
+  /** The coding agent its sessions run: `claude` or `codex`. Empty when Gateway left it out. */
+  agent: string;
+  model: string | null;
+  /** Where it runs: `cloud`, or `byoc` for the owner's own runner. */
+  runsOn: string;
+  /** RFC 3339. Null when Gateway left it out. */
+  createdAt: string | null;
+  lastRunAt: string | null;
+}
+
+/**
+ * One bot from `GET /v1/bots/{id}`: the list's fields, plus when it was paused and when a quota pause ends, the skills
+ * and connectors attached to it, and who can see it (`private`: only its owner; `projects`: its project members).
+ */
+export interface BotDetail extends BotListItem {
+  pausedAt: string | null;
+  resumesAt: string | null;
+  skills: string[];
+  connectors: string[];
+  audience: string | null;
 }
 
 /** One run from `GET /v1/bots/{id}/runs`, limited to the fields the phone reads. */
@@ -35,6 +55,10 @@ export interface BotRunItem {
   outcomeLine: string | null;
   queuedAt: string;
   startedAt: string | null;
+  /** The text that woke the run, when Gateway sends it. */
+  message?: string | null;
+  /** What woke the run ("manual", "time", "github", ...), when Gateway sends it. */
+  source?: string | null;
 }
 
 /** A run as a chat card. `message` is the text that woke the run. */
@@ -66,6 +90,11 @@ function text(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+/** The strings in a list, in order. Anything else reads as an empty list. */
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item !== "") : [];
+}
+
 function textOrNull(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
@@ -88,8 +117,29 @@ function toBot(item: unknown): BotListItem | undefined {
         avatar: textOrNull(bot.avatar),
         paused: bot.paused === true,
         pausedReason: textOrNull(bot.pausedReason),
+        agent: text(bot.agent) ?? "",
+        model: textOrNull(bot.model),
+        runsOn: text(bot.runsOn) ?? "",
+        createdAt: textOrNull(bot.createdAt),
+        lastRunAt: textOrNull(bot.lastRunAt),
       }
     : undefined;
+}
+
+/** `GET /v1/bots/{id}`. Null when the answer has no id. */
+export function readBotDetail(answer: unknown): BotDetail | null {
+  const bot = toBot(answer);
+  const fields = record(answer);
+  return bot
+    ? {
+        ...bot,
+        pausedAt: textOrNull(fields?.pausedAt),
+        resumesAt: textOrNull(fields?.resumesAt),
+        skills: strings(fields?.skills),
+        connectors: strings(fields?.connectors),
+        audience: textOrNull(fields?.audience),
+      }
+    : null;
 }
 
 /** `GET /v1/bots`. A bot with an empty id is dropped. */
@@ -112,6 +162,8 @@ function readRun(item: unknown): BotRunItem | undefined {
         outcomeLine: textOrNull(run.outcomeLine),
         queuedAt,
         startedAt: textOrNull(run.startedAt),
+        message: textOrNull(run.message),
+        source: textOrNull(run.source),
       }
     : undefined;
 }
@@ -161,4 +213,52 @@ export function readBotSessionDetail(answer: unknown): BotSessionDetail {
       return card ? [card] : [];
     }),
   };
+}
+
+/** One trigger of a bot, from `GET /v1/bots/{id}/triggers`: what wakes it, and whether it is on. */
+export interface BotTriggerItem {
+  id: string;
+  /** `time`, `github`, `slack`, `linear`, `manual`, `webhook` or `mention`. */
+  kind: string;
+  prompt: string;
+  enabled: boolean;
+  schedule: { everySeconds: number | null; cron: string | null; timezone: string | null } | null;
+  nextRunAt: string | null;
+}
+
+/** The fields `PATCH /v1/bots/{id}` changes here. Fields left out stay as they are. */
+export interface UpdateBotBody {
+  name?: string;
+  job?: string;
+  avatar?: string | null;
+}
+
+function readTrigger(item: unknown): BotTriggerItem | undefined {
+  const trigger = record(item);
+  const id = trigger && text(trigger.id);
+  const schedule = record(trigger?.schedule);
+  return trigger && id
+    ? {
+        id,
+        kind: text(trigger.kind) ?? "",
+        prompt: text(trigger.prompt) ?? "",
+        enabled: trigger.enabled === true,
+        schedule: schedule
+          ? {
+              everySeconds: typeof schedule.everySeconds === "number" ? schedule.everySeconds : null,
+              cron: textOrNull(schedule.cron),
+              timezone: textOrNull(schedule.timezone),
+            }
+          : null,
+        nextRunAt: textOrNull(trigger.nextRunAt),
+      }
+    : undefined;
+}
+
+/** `GET /v1/bots/{id}/triggers`. A trigger with an empty id is dropped. */
+export function readBotTriggers(answer: unknown): BotTriggerItem[] {
+  return items(record(answer)?.triggers).flatMap((item) => {
+    const trigger = readTrigger(item);
+    return trigger ? [trigger] : [];
+  });
 }

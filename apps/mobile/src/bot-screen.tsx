@@ -1,4 +1,4 @@
-import { botRouteMissing, botsOn, CoreError, type BotRunCard } from "@nexus/kit";
+import { botRouteMissing, botsOn, CoreError, type BotDetail, type BotRunCard } from "@nexus/kit";
 import { router, Stack, useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, useColorScheme, View } from "react-native";
@@ -9,6 +9,7 @@ import { LOOKS, LOOK_LABELS, lookOf, nextLook, type LookKey } from "@/bot-look";
 import { BotMark } from "@/bot-mark";
 import { BOT_AGENTS, newBotRequest, type BotAgent, type BotOwner } from "@/bot-new";
 import { botPausedLine, botsErrorLine, pauseByHand, botsUnavailable, keepMark, rowMark } from "@/bot-open";
+import { BotProfile } from "@/bot-profile-screen";
 import { closeStep, type BotView } from "@/bot-view";
 import { botRows, type BotRow } from "@/bot-rows";
 import { said } from "@/bot-said";
@@ -110,7 +111,7 @@ export function BotScreen() {
     void openSession(row, current);
   }, [openSession]);
 
-  const load = useCallback(async (current: () => boolean, prefer?: string) => {
+  const load = useCallback(async (current: () => boolean, prefer?: string, keep?: BotView) => {
     flight.current += 1;
     opening.current = false;
     const answer = await core.me().then((me) => ({ me }), () => null);
@@ -158,13 +159,17 @@ export function BotScreen() {
     }
     setListNotice(null);
     const picked = fetched.find((row) => row.id === (prefer ?? page.current));
+    if (keep?.kind === "profile" && fetched.some((row) => row.id === keep.id)) {
+      setView(keep);
+      return;
+    }
     show(picked, current);
   }, [core, show]);
 
   useFocusEffect(useCallback(() => {
     const visit = ++gen.current;
     let live = true;
-    void load(() => live && gen.current === visit);
+    void load(() => live && gen.current === visit, undefined, viewRef.current);
     return () => { live = false; };
   }, [load]));
 
@@ -240,10 +245,14 @@ export function BotScreen() {
     }
   };
 
-  const openId = view.kind === "chat" ? view.id : null;
+  const viewRef = useRef<BotView>(view);
+  viewRef.current = view;
+  const profile = view.kind === "profile";
+  const openId = view.kind === "chat" || view.kind === "profile" ? view.id : null;
   const openRow = roster.find((row) => row.id === openId) ?? null;
   const making = view.kind === "new";
   const chat = view.kind === "chat" && !!openRow;
+  const profileShown = profile && !!openRow;
   const showBox = view.kind === "chat" && view.composer && chat;
   const listShown = view.kind === "list" && !chat;
   const listFailed = view.kind === "list" && view.failed;
@@ -281,6 +290,43 @@ export function BotScreen() {
       setResuming(false);
     }
   };
+  /**
+   * A suggestion asked the bot something: open its chat with the request written in the message box, not sent, so the
+   * person finishes it and sends it. A chat already open for this bot keeps its session.
+   */
+  const askBot = (row: Marked, draft: string) => {
+    const opened = page.current === row.id && !!sessionId;
+    if (!opened) {
+      const visit = ++gen.current;
+      show(row, () => gen.current === visit);
+    }
+    setView({ kind: "chat", id: row.id, composer: true });
+    setDraft(draft);
+  };
+  const openProfile = (row: Marked, from: "chat" | "list") => {
+    haptic("tap");
+    setView({ kind: "profile", id: row.id, from });
+  };
+  /** Pause or Resume answered on the profile: take Gateway's bot into the list, so the profile and the rows follow it. */
+  const profileChanged = (bot: BotDetail | null) => {
+    const apply = (rows: Marked[]) => rows.map((item) => (bot && item.id === bot.id ? { ...item, ...bot, pausedAt: undefined, resumesAt: undefined } : item));
+    setRoster(apply);
+    setResumeNotice(null);
+    if (!bot) {
+      const visit = ++gen.current;
+      void load(() => gen.current === visit, undefined, viewRef.current);
+    }
+  };
+  /** The bot is deleted: back to the list, without it, then read the list again. */
+  const profileDeleted = () => {
+    const id = openId;
+    page.current = null;
+    setRoster((rows) => rows.filter((item) => item.id !== id));
+    setView({ kind: "list", failed: false });
+    setCards([]);
+    const visit = ++gen.current;
+    void load(() => gen.current === visit);
+  };
   const canSend = draft.trim() !== "" && !sending && !!sessionId && !pausedOpen;
   const retryList = () => {
     haptic("tap");
@@ -295,6 +341,10 @@ export function BotScreen() {
     if (step === "new") {
       setView({ kind: "list", failed: false });
       setMakeNotice(null);
+      return;
+    }
+    if (step === "profile" && view.kind === "profile") {
+      setView(view.from === "chat" ? { kind: "chat", id: view.id, composer: true } : { kind: "list", failed: false });
       return;
     }
     if (step === "chat") {
@@ -315,25 +365,37 @@ export function BotScreen() {
     setBotLook(nextLook(roster.map((row) => lookOf(row.avatar, row.id))));
     setView({ kind: "new" });
   };
-  const title = making ? "New bot" : openRow?.name || "Bots";
+  const title = making ? "New bot" : profileShown ? "Profile" : openRow?.name || "Bots";
   const oldest = cards.toReversed();
 
   return (
     <KeyboardAvoidingView behavior="padding" style={[styles.screen, { backgroundColor: theme.screen, paddingTop: insets.top, paddingBottom: Math.max(insets.bottom, 12) }]}>
       <Stack.Screen options={{ title, headerShown: false, statusBarStyle: dark ? "light" : "dark", contentStyle: { backgroundColor: theme.screen } }} />
+      {profileShown ? null : (
       <View style={styles.head}>
-        <Pressable accessibilityRole="button" accessibilityLabel={chat || making ? "Bots" : "Back"} onPress={close} style={styles.iconButton} hitSlop={8}>
+        <Pressable accessibilityRole="button" accessibilityLabel={chat || making || profileShown ? "Bots" : "Back"} onPress={close} style={styles.iconButton} hitSlop={8}>
           <Icon name="back" size={18} color={theme.foreground} />
         </Pressable>
-        <Text style={[styles.headTitle, { color: theme.foreground }]} numberOfLines={1}>{listShown ? "" : title}</Text>
+        {chat && openRow ? (
+          <Pressable accessibilityRole="button" accessibilityLabel={openRow.name + ", profile"} onPress={() => openProfile(openRow, "chat")} style={styles.headButton}>
+            <Text style={[styles.headTitle, styles.headTitleInline, { color: theme.foreground }]} numberOfLines={1}>{title}</Text>
+          </Pressable>
+        ) : (
+          <Text style={[styles.headTitle, { color: theme.foreground }]} numberOfLines={1}>{listShown ? "" : title}</Text>
+        )}
         {listShown ? (
           <Pressable accessibilityRole="button" accessibilityLabel="Make a bot" onPress={startNew} style={styles.iconButton} hitSlop={8}>
             <Icon name="plus" size={18} color={theme.foreground} />
           </Pressable>
+        ) : chat && openRow ? (
+          <Pressable accessibilityRole="button" accessibilityLabel="Bot profile" onPress={() => openProfile(openRow, "chat")} style={styles.iconButton} hitSlop={8}>
+            <Icon name="info" size={18} color={theme.foreground} />
+          </Pressable>
         ) : <View style={styles.iconButton} />}
       </View>
+      )}
       <ScrollView style={styles.scroll} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.scrollContent}>
-        {listNotice && !chat && !making ? (
+        {listNotice && !chat && !making && !profileShown ? (
           <View style={[styles.stateCard, { backgroundColor: theme.card, borderColor: theme.border }]} accessibilityLiveRegion="polite">
             <Text style={[styles.stateTitle, { color: theme.foreground }]}>{listFailed ? "Couldn't load your bots" : "Bots"}</Text>
             <Text style={[styles.stateLine, { color: theme.muted }]}>{listNotice}</Text>
@@ -436,6 +498,7 @@ export function BotScreen() {
                     accessibilityLabel={[row.name, row.job, row.paused ? "Paused" : null, row.mark, row.label].filter(Boolean).join(", ")}
                     accessibilityState={{ selected: row.id === openId }}
                     onPress={() => choose(row)}
+                    onLongPress={() => openProfile(row, "list")}
                     style={({ pressed }) => [styles.row, pressed && { backgroundColor: theme.rowPressed }]}
                   >
                     <View style={[styles.markTile, { backgroundColor: theme.fill }]}>
@@ -468,6 +531,16 @@ export function BotScreen() {
               </View>
             )}
           </View>
+        ) : null}
+        {profileShown && openRow ? (
+          <BotProfile
+            row={openRow}
+            newestRun={page.current === openRow.id ? (cards[0]?.status ?? null) : null}
+            onBack={close}
+            onChanged={profileChanged}
+            onDeleted={profileDeleted}
+            onAsk={(draft) => askBot(openRow, draft)}
+          />
         ) : null}
         {chat && openRow ? (
           <View accessibilityLiveRegion="polite">
@@ -562,6 +635,8 @@ const styles = StyleSheet.create({
   head: { height: 44, flexDirection: "row", alignItems: "center", paddingHorizontal: 8, gap: 4 },
   iconButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
   headTitle: { flex: 1, fontFamily: font.medium, fontSize: 17, lineHeight: 22 },
+  headButton: { flex: 1, height: 44, justifyContent: "center" },
+  headTitleInline: { flex: 0 },
   scroll: { flex: 1 },
   scrollContent: { flexGrow: 1, paddingHorizontal: 16, paddingBottom: 16 },
   row: { flexDirection: "row", alignItems: "center", gap: 12 },

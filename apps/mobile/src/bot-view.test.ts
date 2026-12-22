@@ -8,4 +8,9 @@ describe("closeStep", () => {
     const others: BotView[] = [{ kind: "loading" }, { kind: "off" }, { kind: "list", failed: false }, { kind: "list", failed: true }];
     expect(others.map(closeStep)).toEqual(["back", "back", "back", "back"]);
   });
+
+  it("leaves a profile for where it was opened", () => {
+    expect(closeStep({ kind: "profile", id: "bot_1", from: "chat" })).toBe("profile");
+    expect(closeStep({ kind: "profile", id: "bot_1", from: "list" })).toBe("profile");
+  });
 });
