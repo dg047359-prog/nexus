@@ -4,7 +4,9 @@
 //! (`app_relay`). `--browser-mcp` relays the session's browser tools there too, and `--mcp-launch=<name>` starts one
 //! of a run's servers for an agent that takes them in its session. Each is `nexus_workbench`'s, as the desktop app runs
 //! them, so the host stays a static binary with no keychain or GUI code. On a cloud machine the built-in server also
-//! has the shared memory tools on the notes' read-only copy (`crate::cloud_tools`).
+//! has the shared memory tools on the notes' read-only copy (`crate::cloud_tools`). Their calls go to the host's socket
+//! (`nexus_workbench::memory::relay_call`): the host answers `recall` from the copy, and hands writes to the person's
+//! app or keeps them for it (`crate::memory_queue`).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -109,13 +111,21 @@ fn builtin(redaction: Option<&Paths>) -> i32 {
             gemini_schema(&mut tool.input_schema);
         }
     }
-    // Set on a cloud machine only ([`crate::cloud_tools`]): `recall` on the notes' read-only copy.
+    // Set on a cloud machine only ([`crate::cloud_tools`]): the memory tools on the notes' read-only copy, their calls
+    // handed to this machine's host on the run's socket (`crate::memory_queue`).
     let memory = std::env::current_dir()
         .ok()
         .and_then(|cwd| nexus_agent_memory::tools::Session::from_mcp_env(&cwd, &|name| std::env::var(name).ok()));
+    let socket = app_socket_env();
+    let relay_memory = socket.as_ref().map(|(address, token)| {
+        move |name: &str, arguments: &Value| nexus_workbench::memory::relay_call(address, token, name, arguments)
+    });
+    let relay_memory = relay_memory
+        .as_ref()
+        .map(|relay| relay as nexus_workbench::memory::Relay<'_>);
     let local = memory
         .as_ref()
-        .map(nexus_workbench::memory::local_tools)
+        .map(|memory| nexus_workbench::memory::cloud_tools(memory, relay_memory))
         .unwrap_or_default();
     serve_lines(
         std::io::stdin().lock(),
@@ -173,7 +183,7 @@ async fn request_redaction(paths: &Paths, body: Value) -> std::result::Result<Va
             .map_err(|_| Connection)?;
         host.call(REDACT_CALL, body).await.0
     } else {
-        let stream = tokio::net::UnixStream::connect(paths.socket())
+        let stream = crate::client::open_socket(&paths.socket())
             .await
             .map_err(|_| Connection)?;
         let mut host = crate::client::connect(stream, token.trim())
@@ -231,7 +241,7 @@ mod tests {
         let home = dir.path().into();
         let (stop, done) = tokio::sync::watch::channel(false);
         let (ready, listening) = tokio::sync::oneshot::channel();
-        let host = tokio::spawn(crate::serve(
+        let host = nexus_task::spawn(crate::serve(
             paths.clone(),
             home,
             crate::Listen::Socket,

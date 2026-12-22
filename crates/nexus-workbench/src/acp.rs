@@ -257,6 +257,11 @@ struct Asking {
     call: Option<String>,
 }
 
+/// A path from a location or diff, with blank values treated as absent.
+fn usable_file_path(location: &Value) -> Option<&str> {
+    field(location, "path").filter(|path| !path.trim().is_empty())
+}
+
 /// A tool call as its updates describe it so far.
 #[derive(Default)]
 struct Call {
@@ -308,6 +313,7 @@ enum PromptState {
 
 pub struct Driver {
     profile: Profile,
+    opening_commands: Option<(String, Vec<String>)>,
     cwd: String,
     native_id: String,
     resume: bool,
@@ -409,6 +415,7 @@ impl Driver {
             steering: profile.steering.before_initialize(),
             accepts_images: !profile.is_generic(),
             profile,
+            opening_commands: None,
             cwd: start.cwd.to_string(),
             native_id: start.native_id.to_string(),
             resume: start.resume,
@@ -548,7 +555,7 @@ impl Driver {
             .into_iter()
             .chain(invalid_names)
             .chain(self.mcp.unavailable_notice())
-            .map(|text| Out::Event(WbEvent::Notice { text }))
+            .map(|text| Out::Event(WbEvent::notice(text)))
             .collect()
     }
 
@@ -708,10 +715,16 @@ impl Driver {
             model: self.model.clone(),
             version: self.version.clone(),
         }];
+        if let Some((id, commands)) = self.opening_commands.take()
+            && self.session.as_deref() == Some(&id)
+        {
+            out.push(Out::Event(WbEvent::Commands { commands }));
+        }
         if self.profile.is_generic() && !self.resume {
-            out.push(Out::Event(WbEvent::Notice {
-                text: format!("{} manages its own permission mode.", self.profile.name),
-            }));
+            out.push(Out::Event(WbEvent::notice(format!(
+                "{} manages its own permission mode.",
+                self.profile.name
+            ))));
         }
         out.extend(offered);
         out.extend(self.app_discovery_opened());
@@ -737,6 +750,7 @@ impl Driver {
         out.extend(settings);
         if self.reverted {
             out.push(Out::Event(WbEvent::Notice {
+                kind: None,
                 text: format!(
                     "{} keeps the reverted turns in its conversation, so it may still refer to them.",
                     self.profile.name
@@ -747,9 +761,10 @@ impl Driver {
             Some(effort) => match self.thought_level(effort) {
                 Some(value) => Some(LevelPick::Explicit(value)),
                 None => {
-                    out.push(Out::Event(WbEvent::Notice {
-                        text: format!("{} This session uses its default.", self.unsupported_level()),
-                    }));
+                    out.push(Out::Event(WbEvent::notice(format!(
+                        "{} This session uses its default.",
+                        self.unsupported_level()
+                    ))));
                     None
                 }
             },
@@ -943,7 +958,7 @@ impl Driver {
         json!({ "sessionId": session, "prompt": prompt })
     }
 
-    fn end_text(&mut self) -> Vec<Out> {
+    pub(crate) fn end_text(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
         if let Some((id, text)) = self.thought.take().filter(|(_, text)| !text.trim().is_empty()) {
             out.push(Out::Event(WbEvent::Thinking { id, text, parent: None }));
@@ -1257,9 +1272,10 @@ impl Driver {
                         ));
                     }
                     (None, Some(error)) => {
-                        let mut out = vec![Out::Event(WbEvent::Notice {
-                            text: format!("{} did not take this session's model: {error}", self.profile.name),
-                        })];
+                        let mut out = vec![Out::Event(WbEvent::notice(format!(
+                            "{} did not take this session's model: {error}",
+                            self.profile.name
+                        )))];
                         out.extend(self.settled());
                         out
                     }
@@ -1325,16 +1341,14 @@ impl Driver {
                         if let Some(auto) = policy_notice
                             && (!opening || !self.resume)
                         {
-                            out.push(Out::Event(WbEvent::Notice {
-                                text: auto.policy_notice.to_string(),
-                            }));
+                            out.push(Out::Event(WbEvent::notice(auto.policy_notice.to_string())));
                         }
                         if opening
                             && latest
                             && !self.resume
                             && let Some(text) = self.profile.modes.and_then(|modes| (modes.opening_notice)(mode))
                         {
-                            out.push(Out::Event(WbEvent::Notice { text: text.into() }));
+                            out.push(Out::Event(WbEvent::notice(text)));
                         }
                     }
                     // Retry an unknown Auto mode with the profile's fallback if this is still the latest request.
@@ -1363,6 +1377,7 @@ impl Driver {
                     }
                     (Some(request_id), error) => out.push(Out::Ack { request_id, error }),
                     (None, Some(error)) => out.push(Out::Event(WbEvent::Notice {
+                        kind: None,
                         text: format!(
                             "{} did not take this session's permission mode: {error}",
                             self.profile.name
@@ -1415,15 +1430,10 @@ impl Driver {
             .content
             .iter()
             .find(|entry| entry.get("type").and_then(Value::as_str) == Some("diff"));
-        let path = diff
-            .and_then(|diff| diff.get("path"))
-            .and_then(Value::as_str)
-            .map(String::from)
-            .or_else(|| call.path.clone())
-            .unwrap_or_default();
-        match call.kind.as_str() {
-            "read" => ("Read".into(), json!({ "file_path": path })),
-            "edit" => {
+        let path = diff.and_then(usable_file_path).or(call.path.as_deref());
+        match (call.kind.as_str(), path) {
+            ("read", Some(path)) => ("Read".into(), json!({ "file_path": path })),
+            ("edit", Some(path)) => {
                 let (old, new) = match &profile.tool_presentation {
                     Some(presentation) => (presentation.edit_text)(diff),
                     None => (
@@ -1441,6 +1451,11 @@ impl Driver {
                         json!({ "file_path": path, "content": new.unwrap_or("") }),
                     ),
                 }
+            }
+            (kind @ ("read" | "edit"), None) => {
+                let title = call.title.trim();
+                let name = if title.is_empty() { kind } else { title };
+                (crate::tool_rows::acp_title_name(name), call.raw_input.clone())
             }
             _ => {
                 let name = [&call.name, &call.title]
@@ -1540,8 +1555,12 @@ impl Driver {
         {
             call.status = status;
         }
-        if let Some(path) = update.pointer("/locations/0/path").and_then(Value::as_str) {
-            call.path = Some(path.to_string());
+        if let Some(locations) = update["locations"].as_array() {
+            if let Some(path) = locations.iter().find_map(usable_file_path) {
+                call.path = Some(path.to_string());
+            } else if locations.first().and_then(|location| field(location, "path")).is_some() {
+                call.path = None;
+            }
         }
         if let Some(input) = update.get("rawInput") {
             call.raw_input = input.clone();
@@ -1633,6 +1652,20 @@ impl Driver {
             }
         }
         out
+    }
+
+    fn advertised_commands(&mut self, params: &Value, update: &Value) -> Vec<Out> {
+        let Some((id, commands)) = field(params, "sessionId").zip(crate::code_skills::acp_commands(update)) else {
+            return Vec::new();
+        };
+        if self.matches_session(params) {
+            return vec![Out::Event(WbEvent::Commands { commands })];
+        }
+        // Some peers send the update before answering session/new. Publish it only if that answer names this session.
+        if self.session.is_none() && self.asked.values().any(|ask| matches!(ask, Asked::Open)) {
+            self.opening_commands = Some((id.into(), commands));
+        }
+        Vec::new()
     }
 
     fn matches_session(&self, params: &Value) -> bool {
@@ -1831,6 +1864,82 @@ impl Driver {
     }
 }
 
+impl Driver {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn read_after_exit(&mut self, line: &str) -> Vec<Out> {
+        self.read_frame(line, true)
+    }
+
+    fn read_frame(&mut self, line: &str, draining: bool) -> Vec<Out> {
+        if self.closed {
+            return Vec::new();
+        }
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            return if !draining && self.profile.is_generic() && !self.asked.is_empty() {
+                self.reject_generic_run("The agent sent invalid JSON.")
+            } else {
+                Vec::new()
+            };
+        };
+        let method = field(&message, "method");
+        if draining && method == Some(wire::PERMISSION_METHOD) {
+            return Vec::new();
+        }
+        if self.profile.is_generic()
+            && let Some(out) = self.reject_generic_frame(&message)
+        {
+            return out;
+        }
+        #[cfg(feature = "grok")]
+        if self.profile.plan_usage().is_some()
+            && method.is_none()
+            && let Some(id) = message
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.strip_prefix("nexus-billing-"))
+                .and_then(|id| id.parse().ok())
+        {
+            return vec![self.billing_answer(id, &message)];
+        }
+        let rpc = message.get("id").cloned();
+        match (method, rpc) {
+            // the agent's own request: an approval, or something this client does not offer.
+            (Some(wire::PERMISSION_METHOD), Some(rpc)) => {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                self.approve(rpc, &params, true)
+            }
+            (Some(_), Some(rpc)) => vec![Out::Reply(
+                json!({ "jsonrpc": "2.0", "id": rpc, "error": { "code": NO_SUCH_METHOD, "message": format!("Nexus does not offer this to {}.", self.profile.name) } })
+                    .to_string(),
+            )],
+            (Some("session/update"), None) => {
+                let Some(update) = message.pointer("/params/update") else {
+                    return Vec::new();
+                };
+                let params = &message["params"];
+                if field(update, "sessionUpdate") == Some("available_commands_update") {
+                    return self.advertised_commands(params, update);
+                }
+                if self.profile.is_generic() && !self.matches_session(params) {
+                    return Vec::new();
+                }
+                if field(update, "sessionUpdate") == Some("config_option_update") {
+                    self.config_updated(update);
+                    return Vec::new();
+                }
+                // A load replays the conversation the session's log already holds.
+                if self.loading || (self.profile.is_generic() && self.prompt_state == PromptState::Idle) {
+                    return Vec::new();
+                }
+                self.update(update)
+            }
+            (Some(method), None) => self.app_discovery_update(method, &message["params"]).into_iter().collect(),
+            (None, Some(rpc)) => rpc.as_u64().map(|id| self.answered(id, &message)).unwrap_or_default(),
+            (None, None) => Vec::new(),
+        }
+    }
+}
+
 impl Protocol for Driver {
     fn require_launch_model(&mut self, model: &str) {
         if !self.profile.is_generic() {
@@ -1907,8 +2016,8 @@ impl Protocol for Driver {
         self.version.as_deref()
     }
 
-    fn say(&mut self, say: Say) -> Vec<Out> {
-        if let Say::LinkedSteer { seq, text } = say {
+    fn say_with_seq(&mut self, say: Say, _seq: Option<i64>) -> Vec<Out> {
+        if let Say::LinkedSteer { seq, text, .. } = say {
             return self.steer(SteerOrigin::Linked(seq), text);
         }
         if self.closed {
@@ -1932,17 +2041,23 @@ impl Protocol for Driver {
                 text,
                 person: false,
                 images,
+                ..
             } if images.is_empty() && self.steering.supports_steering() && (self.running || self.own_turn) => {
                 self.steer(SteerOrigin::Notice, text)
             }
-            Say::Steer { text, images, person } if self.running => {
-                let queued = crate::driver::QueuedTurn::steer(person, &text);
+            Say::Steer {
+                text,
+                images,
+                person,
+                setup_authority,
+            } if self.running => {
+                let queued = crate::driver::QueuedTurn::steer(person, &text, setup_authority);
                 self.waiting.push_back((text, images));
                 vec![Out::TurnQueued(queued)]
             }
             Say::User { text, images } if self.running => {
                 self.waiting.push_back((text, images));
-                vec![Out::TurnQueued(crate::driver::QueuedTurn::Person)]
+                vec![Out::TurnQueued(crate::driver::QueuedTurn::DriverInput(None))]
             }
             Say::User { text, images } | Say::Steer { text, images, .. } => self.prompt(text, images),
             Say::Interrupt { request } => {
@@ -2072,65 +2187,7 @@ impl Protocol for Driver {
     }
 
     fn read(&mut self, line: &str) -> Vec<Out> {
-        if self.closed {
-            return Vec::new();
-        }
-        let Ok(message) = serde_json::from_str::<Value>(line) else {
-            return if self.profile.is_generic() && !self.asked.is_empty() {
-                self.reject_generic_run("The agent sent invalid JSON.")
-            } else {
-                Vec::new()
-            };
-        };
-        let method = field(&message, "method");
-        if self.profile.is_generic()
-            && let Some(out) = self.reject_generic_frame(&message)
-        {
-            return out;
-        }
-        #[cfg(feature = "grok")]
-        if self.profile.plan_usage().is_some()
-            && method.is_none()
-            && let Some(id) = message
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| id.strip_prefix("nexus-billing-"))
-                .and_then(|id| id.parse().ok())
-        {
-            return vec![self.billing_answer(id, &message)];
-        }
-        let rpc = message.get("id").cloned();
-        match (method, rpc) {
-            // the agent's own request: an approval, or something this client does not offer.
-            (Some(wire::PERMISSION_METHOD), Some(rpc)) => {
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
-                self.approve(rpc, &params, true)
-            }
-            (Some(_), Some(rpc)) => vec![Out::Reply(
-                json!({ "jsonrpc": "2.0", "id": rpc, "error": { "code": NO_SUCH_METHOD, "message": format!("Nexus does not offer this to {}.", self.profile.name) } })
-                    .to_string(),
-            )],
-            (Some("session/update"), None) => {
-                if self.profile.is_generic() && !self.matches_session(&message["params"]) {
-                    return Vec::new();
-                }
-                let Some(update) = message.pointer("/params/update") else {
-                    return Vec::new();
-                };
-                if field(update, "sessionUpdate") == Some("config_option_update") {
-                    self.config_updated(update);
-                    return Vec::new();
-                }
-                // A load replays the conversation the session's log already holds.
-                if self.loading || (self.profile.is_generic() && self.prompt_state == PromptState::Idle) {
-                    return Vec::new();
-                }
-                self.update(update)
-            }
-            (Some(method), None) => self.app_discovery_update(method, &message["params"]).into_iter().collect(),
-            (None, Some(rpc)) => rpc.as_u64().map(|id| self.answered(id, &message)).unwrap_or_default(),
-            (None, None) => Vec::new(),
-        }
+        self.read_frame(line, false)
     }
 
     fn live_steering(&self) -> Option<bool> {

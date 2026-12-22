@@ -8,13 +8,14 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use nexus_desktop_agents::modes::{MODES, mode_words};
 use nexus_desktop_models::effort::raw_id;
-use nexus_desktop_sessions::code::{Todo, TodoStatus};
+use nexus_desktop_sessions::code::{Block, Todo, TodoStatus};
 use nexus_desktop_ui::dock_pieces::{QUEUE_LINE, queue_text};
 use nexus_desktop_ui::glass::FloatingGround;
 use nexus_desktop_ui::i18n::tr;
 use nexus_desktop_ui::menu::{menu_divider, menu_label, menu_row};
 use nexus_desktop_ui::motion;
 use nexus_desktop_ui::palette::Palette;
+use nexus_desktop_ui::tooltip::Tip as _;
 use nexus_workbench::event::{PermissionMode, SessionAgent};
 
 /// The canon's answers to a plan (`canon_transcript.py`, Claude's plan approval), each with the mode it sets. The first
@@ -55,6 +56,39 @@ pub fn next_prompt_mode(current: PermissionMode, offered: &[PermissionMode]) -> 
 /// The Stop button's tooltip while a turn runs (`interrupt.ts`'s `interruptTitle`).
 pub fn interrupt_title(agent: SessionAgent) -> &'static str {
     nexus_desktop_agents::ui(agent).interrupt_title()
+}
+
+/// The model the session's latest top-level turn ran on, while `agent` ran it. None before its first finished turn.
+pub fn last_turn_model(blocks: &[Block], agent: SessionAgent) -> Option<&str> {
+    blocks.iter().rev().find_map(|block| match block {
+        Block::Turn {
+            model: Some(model),
+            agent: ran,
+            ..
+        } if ran.is_none_or(|ran| ran == agent) => Some(model.as_str()),
+        _ => None,
+    })
+}
+
+/// The model name on a session's chip. A pick names its model. A session on the agent's default names the model its
+/// last turn `ran` on, so the chip reads the same before and after the agent lists its models. A pick back to the
+/// default that waits for the next turn names the default. None when nothing names a model: the chip shows the agent.
+pub fn chip_model_label(
+    catalog: &[nexus_workbench::agent_models::Model],
+    picked: Option<&str>,
+    waiting: bool,
+    ran: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = picked {
+        return Some(session_model_label(catalog, id));
+    }
+    let ran = || ran.map(|id| session_model_label(catalog, id));
+    let default = || nexus_desktop_sessions::code::default_model_name(catalog);
+    if waiting {
+        default().or_else(ran)
+    } else {
+        ran().or_else(default)
+    }
 }
 
 /// The chip label for a session's model: match the agent's catalog by id or resolved id so a routed provider id like
@@ -193,7 +227,8 @@ pub fn queue_tag(label: SharedString, palette: Palette) -> Div {
 }
 
 /// The permission mode's chip after the effort (`composer-foot`'s `mode`): a quiet shield at the agent's default, the
-/// mode's name otherwise, and only a red icon of its own for the riskiest mode. Its tooltip names the mode, with ⇧Tab.
+/// mode's name otherwise, and only a red icon of its own for the riskiest mode. Icon only, its tooltip names the mode,
+/// with ⇧Tab.
 pub fn mode_chip(
     id: &'static str,
     agent: SessionAgent,
@@ -213,11 +248,13 @@ pub fn mode_chip(
     } else {
         palette.faint
     };
-    let tip = if waiting {
+    let names = mode_chip_names(mode, quiet, compact);
+    let tip: SharedString = if waiting {
         format!("{}. {}", mode_tip(name), nexus_workbench::picker_values::APPLIES_LATER)
     } else {
         mode_tip(name)
-    };
+    }
+    .into();
     h_flex()
         .id(id)
         .h(px(26.))
@@ -231,11 +268,34 @@ pub fn mode_chip(
         .when(waiting, |chip| chip.opacity(0.6))
         .role(Role::Button)
         .aria_label(SharedString::from(mode_tip(name)))
-        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-        .child(Icon::new(if risky { Lucide::ShieldX } else { Lucide::Shield }).size(px(14.)))
-        .when(mode_chip_names(mode, quiet, compact), |chip| {
-            chip.child(div().max_w(px(160.)).truncate().child(name))
+        .when(!names, |chip| {
+            chip.tip_icon_with(mode_tip(name), move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
         })
+        .child(Icon::new(if risky { Lucide::ShieldX } else { Lucide::Shield }).size(px(14.)))
+        .when(names, |chip| chip.child(div().max_w(px(160.)).truncate().child(name)))
+}
+
+/// What the one model chip says about the permission mode: nothing at the agent's default; else the mode's shield and
+/// name, for its icon and tooltip, and whether it is the riskiest mode, whose shield is red.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeNote {
+    pub icon: Lucide,
+    pub name: &'static str,
+    pub risky: bool,
+}
+
+pub fn mode_note(agent: SessionAgent, mode: PermissionMode) -> Option<ModeNote> {
+    if mode == nexus_workbench::harness::harness(agent).default_mode() {
+        return None;
+    }
+    let risky = mode == PermissionMode::BypassPermissions;
+    Some(ModeNote {
+        icon: if risky { Lucide::ShieldX } else { Lucide::Shield },
+        name: mode_words(agent, mode).0,
+        risky,
+    })
 }
 
 /// Whether the mode chip writes the mode's name beside its icon. The agent's default mode and a compact composer show

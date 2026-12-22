@@ -4,12 +4,14 @@
 #![allow(dead_code)]
 
 pub mod cross;
+#[cfg(feature = "grok")]
+pub mod isolated;
 pub mod review;
 pub mod watch;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,7 @@ use futures::future::BoxFuture;
 use nexus_workbench::event::{
     Effort, PermissionMode, Sender, SessionAgent, StoredEvent, ThreadSummary, TurnStatus, Usage, Via, WbEvent,
 };
+use nexus_workbench::plans::PlanUsage;
 use nexus_workbench::process::{self, Spawn};
 use nexus_workbench::store::Store;
 use nexus_workbench::{
@@ -36,7 +39,12 @@ pub struct TestHost {
     pub sync: Mutex<Option<Arc<dyn nexus_workbench::session_sync::Backend>>>,
     /// Gateway's routes for local children, as a fake gives them (`tests/local_children.rs`).
     pub local_children: Mutex<Option<Arc<dyn nexus_workbench::linked::local_child::LocalChildren>>>,
+    /// Gateway's session routes for cloud children, as a fake gives them (`tests/orchestra/session_place.rs`).
+    pub cloud: Mutex<Option<Arc<dyn nexus_workbench::linked::cloud::CloudSessions>>>,
     pub launches: Mutex<Vec<LaunchRequest>>,
+    pub plan_reads: AtomicUsize,
+    pub plan_usage: Mutex<Vec<PlanUsage>>,
+    pub plan_read_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     pub refuse_next_launch: AtomicBool,
     pub launch_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     pub choice_identity: Mutex<Option<String>>,
@@ -66,10 +74,33 @@ pub struct TestHost {
     pub agent_context_notice: Mutex<Option<String>>,
     /// The agents the workbench brought agent context for, in order.
     pub agent_context_calls: Mutex<Vec<SessionAgent>>,
+    /// The host reads its agents' choices for a phone: none to offer, and no error (`tests/device_link/away.rs`).
+    pub computer_choices: AtomicBool,
     #[cfg(feature = "grok")]
     pub grok_billing: AtomicBool,
     #[cfg(feature = "grok")]
     pub grok_reports: Mutex<Vec<nexus_workbench::plan_book::PlanReport>>,
+}
+
+/// Give a simulated ACP install its own canonical path so it owns its capability cache entry.
+pub fn fake_acp_install(root: &Path) -> PathBuf {
+    let binary = Path::new(env!("CARGO_BIN_EXE_fake-agy"));
+    let fake = root.join(binary.file_name().expect("fixture executable name"));
+    if std::fs::hard_link(binary, &fake).is_err() {
+        // A separate copier keeps concurrent forks from inheriting a writable executable.
+        #[cfg(unix)]
+        assert!(
+            process::command("cp")
+                .arg(binary)
+                .arg(&fake)
+                .status()
+                .expect("copy fixture executable")
+                .success()
+        );
+        #[cfg(not(unix))]
+        std::fs::copy(binary, &fake).expect("copy fixture executable");
+    }
+    fake
 }
 
 impl Host for TestHost {
@@ -85,6 +116,23 @@ impl Host for TestHost {
         self.grok_billing.load(Ordering::SeqCst)
     }
 
+    fn computer_choices(
+        &self,
+        _agents: Vec<SessionAgent>,
+        _claude_account: Option<PathBuf>,
+    ) -> BoxFuture<'static, Result<nexus_workbench::computer::settings::NativeChoices, String>> {
+        let answers = self.computer_choices.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if !answers {
+                return Err("Execution settings are not available on this computer.".into());
+            }
+            Ok(nexus_workbench::computer::settings::NativeChoices {
+                agents: vec![],
+                logins: vec![],
+            })
+        })
+    }
+
     fn session_sync(&self) -> Option<Arc<dyn nexus_workbench::session_sync::Backend>> {
         self.sync.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -93,6 +141,9 @@ impl Host for TestHost {
     }
     fn session_choice_identity(&self) -> Option<String> {
         self.choice_identity.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+    fn cloud_sessions(&self) -> Option<Arc<dyn nexus_workbench::linked::cloud::CloudSessions>> {
+        self.cloud.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
     fn opencode_allow_mcp_reads(&self) -> bool {
         self.opencode_allow_mcp_reads.load(Ordering::SeqCst)
@@ -194,6 +245,18 @@ impl Host for TestHost {
                 local_provider: None,
                 model: None,
             })
+        })
+    }
+
+    fn plans(&self) -> BoxFuture<'static, Vec<PlanUsage>> {
+        self.plan_reads.fetch_add(1, Ordering::SeqCst);
+        let plans = self.plan_usage.lock().expect("fixture plan usage").clone();
+        let gate = self.plan_read_gate.lock().expect("fixture plan gate").clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.acquire().await.expect("plan read gate").forget();
+            }
+            plans
         })
     }
 
@@ -372,6 +435,7 @@ pub fn new_root(project: &str, text: &str) -> NewThread {
         worktree: None,
         parent: None,
         orchestration: true,
+        fast: false,
     }
 }
 

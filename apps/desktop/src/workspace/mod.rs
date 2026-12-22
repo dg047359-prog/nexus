@@ -5,11 +5,15 @@
 //! and its model menu) and [`code_view`] (a Code session). This file holds the state they share and what changes it.
 
 mod account_chip;
+mod account_names;
 mod account_states;
+mod agent_folder_link;
 mod agent_settings;
 mod agent_setup;
 mod agents_tool;
 use nexus_desktop_composer::answer_footer;
+#[cfg(test)]
+mod a11y_tree_tests;
 mod answer_links;
 mod api_keys_view;
 mod approval_keys;
@@ -21,6 +25,7 @@ mod assistant_title;
 mod backdrop;
 mod backdrop_live;
 mod blocked_models;
+mod bot_pay;
 mod bulk_delete;
 mod chat_attachments;
 mod chat_choices;
@@ -36,16 +41,27 @@ mod cite_selection;
 mod claude_trust;
 mod clone_form;
 mod clones;
+mod cloud_accounts;
+mod cloud_asleep;
+mod cloud_awake_menu;
+mod cloud_check;
+mod cloud_codex;
 mod cloud_default;
 #[cfg(test)]
 #[path = "cloud_default_view_tests.rs"]
 mod cloud_default_view_tests;
+mod cloud_ending;
 mod cloud_memory;
+mod cloud_plan_login;
 mod cloud_questions;
+mod cloud_ready;
 mod cloud_row_state;
+mod cloud_saved;
 #[cfg(test)]
 #[path = "cloud_stale_tests.rs"]
 mod cloud_stale_tests;
+mod cloud_start_account;
+mod cloud_starts;
 mod cloud_view;
 pub(crate) use crate::ui::code_block;
 mod code_dock;
@@ -66,12 +82,19 @@ mod controlled_from;
 mod diff_fold;
 mod gateway_chat;
 mod gateway_groups;
+mod gateway_pick;
+#[cfg(test)]
+#[path = "gateway_pick_tests.rs"]
+mod gateway_pick_tests;
 mod gateway_project_delete;
+mod gauge;
+mod gauge_look;
 use nexus_desktop_sidebar::gateway_rows;
 mod ide;
 mod kept_chats;
 pub(crate) mod key_bindings;
 mod launch_motion;
+mod leftover_row;
 mod live_chat;
 #[cfg(test)]
 mod local_mode_tests;
@@ -88,6 +111,8 @@ mod new_project_people_view;
 #[cfg(test)]
 mod new_project_tests;
 mod new_project_view;
+#[cfg(test)]
+mod passing_note_tests;
 mod permission_queue;
 mod plan_host;
 mod plan_probe;
@@ -112,16 +137,16 @@ mod returns;
 mod setup_fix;
 mod share_ui;
 mod warm_chat;
-/// The permission modes with their names, for Settings › Projects' defaults.
-pub(crate) use crate::agents::modes::MODES as PERMISSION_MODES;
 /// Build the new session's background before the first window (`backdrop.rs`).
 pub(crate) use backdrop::prewarm as prewarm_backdrop;
 pub(crate) use code_dock::MenuTrigger;
 pub(crate) use code_dock::menu_item_hover;
+pub(crate) use found_mark_setting::start as start_found_mark;
 pub(crate) use show_replies::start as start_show_replies;
 mod auto_preview;
 mod auto_route_preview;
 pub(crate) mod browser_detach;
+mod cloud_outgoing;
 mod code_session;
 #[cfg(test)]
 mod code_start_tests;
@@ -131,8 +156,9 @@ mod code_view;
 pub(crate) mod commands_detach;
 mod compare_card;
 mod composer;
-pub(crate) use nexus_desktop_composer::cache as composer_cache;
 mod composer_indent;
+#[cfg(test)]
+mod queue_actions_tests;
 pub(crate) use crate::ui::composer_marks;
 pub(crate) use nexus_desktop_composer::strip as composer_strip;
 #[cfg(test)]
@@ -153,19 +179,19 @@ mod frame_cost_tests;
 mod model_picker_cost_tests;
 mod send_now;
 /// Write every window's composer drafts now (`drafts.rs`): the app is quitting.
+pub(crate) use cloud_saved::SavedStarts;
 pub(crate) use drafts::flush as flush_composer_drafts;
 mod agent_switch;
 mod base_pick;
-pub(crate) use crate::agents::modes::takes_auto;
 use crate::models::attached_files;
 pub(crate) use crate::models::code_picker;
+mod channels;
 mod docs_view;
 mod feedback_dialog;
 #[cfg(test)]
 mod file_card_tests;
 use crate::side::file_chips;
 mod file_open;
-use crate::side::file_peek;
 mod file_picker;
 pub(crate) mod find_bar;
 pub(crate) mod find_query;
@@ -178,6 +204,7 @@ mod fork_points;
 mod fork_tests;
 pub(crate) mod gateway_access;
 pub(crate) use crate::ui::glass;
+mod cold_start;
 mod harness;
 mod image_viewer;
 mod inbox_marks;
@@ -190,6 +217,7 @@ mod last_place;
 mod library_view;
 mod limit_line;
 mod link_menu;
+mod machine_detach;
 use crate::ui::logo;
 mod machine_retry;
 use nexus_desktop_sessions::machine_source;
@@ -199,6 +227,7 @@ use nexus_desktop_composer::message_actions;
 use nexus_desktop_composer::message_editor;
 use nexus_desktop_composer::message_versions;
 use nexus_desktop_new_session::menu_side;
+use nexus_desktop_new_session::panel_state::PanelEvent;
 mod mic;
 mod mic_actions;
 use crate::voice::mic_view;
@@ -210,15 +239,15 @@ mod models_view;
 mod move_worktree;
 mod navigation;
 mod new_code;
+mod nexus_budget;
 pub(crate) mod nexus_sign_in;
 mod no_key;
 #[cfg(test)]
 mod notify_allow_tests;
 use nexus_desktop_composer::sent_files;
-mod session_picker;
-pub(crate) use crate::agents::modes::{local_plan_agent, mode_for_agent};
 #[cfg(test)]
 mod agent_window_tests;
+mod session_picker;
 use nexus_desktop_composer::artifact_chip_menu;
 mod artifact_list;
 mod artifact_media;
@@ -230,6 +259,7 @@ mod dispatch;
 #[cfg(test)]
 mod dispatch_tests;
 pub(crate) mod folder_setup_run;
+mod memory_sign_in;
 mod notice_host;
 mod open_chat;
 mod opencode_rows;
@@ -261,17 +291,23 @@ mod pane;
 mod pane_motion;
 mod panel_view;
 mod pay_bar;
+mod pending_sends;
 mod person_subsession;
 mod picker_navigation;
 mod place_links;
 mod plans_off;
 mod project_clone_here;
+mod project_clone_here_chip;
 mod project_clone_here_folder;
 mod project_clone_here_setup;
 #[cfg(test)]
 mod project_clone_here_tests;
+mod project_clone_server;
 mod project_delete;
 mod project_files;
+mod project_settings_servers;
+#[cfg(test)]
+mod project_settings_servers_tests;
 use nexus_desktop_sidebar::project_list;
 mod project_match;
 mod project_memory_menu;
@@ -279,16 +315,26 @@ mod project_menu;
 mod project_menu_github;
 mod project_settings_here;
 mod project_trust_menu;
+mod project_trust_row;
 mod prompt_history;
 mod pull_card;
+mod pull_hover;
 mod pull_stack;
 mod pull_view;
 mod read_only;
 mod resources_host;
+mod trust_notice_row;
 use nexus_desktop_sessions::repo_groups;
 mod review_pick;
 use crate::ui::row_exit;
+#[cfg(test)]
+mod browser_origin_tests;
+mod first_connection;
+mod handoff_card;
+mod held_send;
 mod pull_rollup;
+mod refused_enter;
+mod run_place;
 mod runs;
 mod search;
 mod secret_card;
@@ -299,12 +345,7 @@ mod session_export;
 pub(crate) mod session_keys;
 mod session_menu;
 mod session_menu_offer;
-pub(crate) use session_menu::pull_color;
-#[cfg(test)]
-mod browser_origin_tests;
-mod first_connection;
-mod handoff_card;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use first_connection::tests as first_connection_tests;
 #[cfg(test)]
 mod live_fields_tests;
@@ -313,11 +354,12 @@ mod offline_strip;
 mod onboarding;
 mod queue_drag;
 use nexus_desktop_sessions::queue_hold;
-mod queued_edit;
-const REQUIRES_SIGN_IN: &str = "Requires sign-in";
+mod acp_picker;
+pub(crate) mod acp_review;
 mod action_card;
 mod card_input;
 mod chat_voice;
+mod queued_edit;
 mod restart_prompt;
 mod revoked_notice;
 use nexus_desktop_sidebar::section_pick;
@@ -326,6 +368,8 @@ mod session_drag_edge;
 use nexus_desktop_sidebar::session_drop;
 mod session_drop_undo;
 mod session_message;
+mod session_message_body;
+mod session_result_body;
 // Other sessions' messages in the transcript: their rules (`inbox_rows.rs`) and the senders' logo stack.
 #[cfg(test)]
 mod agent_inbox_tests;
@@ -335,6 +379,7 @@ mod session_accounts;
 use nexus_desktop_sidebar::session_order;
 mod session_peek;
 mod session_peek_background;
+mod session_peek_frame;
 mod session_peek_pull;
 mod session_peek_wake;
 use nexus_desktop_sidebar::session_sections;
@@ -344,6 +389,7 @@ mod session_start;
 use nexus_desktop_sidebar::session_tree;
 mod session_voice;
 use nexus_desktop_sidebar::sessions_list;
+mod found_mark_setting;
 mod settings_access;
 mod settings_assistant;
 mod settings_registry;
@@ -359,8 +405,8 @@ mod side_chat_status;
 mod side_pane;
 mod sidebar;
 mod sidebar_awake;
+mod sidebar_bot_menu;
 mod sidebar_bots;
-mod sidebar_budget;
 mod sidebar_edge_cue;
 mod sidebar_filter;
 mod sidebar_folds;
@@ -371,6 +417,7 @@ mod sidebar_host;
 mod sidebar_machines;
 // The sidebar's session marks (`crates/nexus-desktop-composer/src/status_marks.rs`), at their old path.
 use nexus_desktop_composer::status_marks as sidebar_marks;
+mod session_hints;
 mod sidebar_resize;
 mod sidebar_sections;
 mod sidebar_select;
@@ -392,8 +439,11 @@ mod team_following;
 mod team_presence;
 mod team_sessions;
 mod text_paste;
+mod theme_layout;
 mod title_bar;
 use crate::ui::title_fade;
+mod control_ask_prompt;
+mod remote_control_prompt;
 mod tool_body;
 mod transcript;
 mod update_restart;
@@ -415,6 +465,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ui::tooltip::Tip as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::assets::IconName as Lucide;
@@ -425,10 +476,6 @@ use gpui_kit::component::{Theme, ThemeMode, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-/// The permission modes with their names, for the schedules form in Settings.
-pub(crate) use crate::agents::modes::MODES;
-/// A mode's name as the composer's picker says it, for the transcript's mode marker (`code::mode_marker`).
-pub(crate) use crate::agents::modes::mode_words;
 use crate::backend::Backend;
 use crate::code::{CodeProject, CodeStore};
 use crate::code_run::{CodeEvent, CodeRunner};
@@ -436,13 +483,10 @@ use crate::gateway::Event;
 use crate::model::{ModelChoice, SessionSummary};
 use crate::owner::Owner;
 use crate::palette::{Palette, ThemeChoice};
-pub(crate) use code_dock::{menu_box, menu_label, menu_row};
 use code_view::CodeView;
 use mic::MicState;
 use settings_view::SettingsSection;
 use transcript::Entry;
-/// The chat's Markdown style, for the Assistant's answers (`pages/agent.rs`).
-pub(crate) use transcript::prose;
 
 actions!(workspace, [NewChat, ToggleSidebar, FindChat, FindInChat]);
 // The next and the previous match, find reopened with its last query when closed (F3, Shift+F3, Mod+G, Mod+Shift+G).
@@ -455,10 +499,9 @@ actions!(workspace, [OpenSettings]);
 actions!(workspace, [OpenAssistant, AskAboutNexus]);
 // A new conversation with Nexus from anywhere in the window (Cmd+Shift+J, or Ctrl+Shift+J).
 actions!(workspace, [NewConversation]);
-/// ⌃⌘O: the account switcher.
+// ⌃⌘O: the account switcher.
 actions!(workspace, [SwitchAccount]);
 pub use page_panel::TogglePageCommentMode;
-pub(crate) use side_pane::ide_selection::AddSelectionToChat;
 pub use side_pane::{
     MaximizeTerminal, NewTerminal, ResetLayout, SideTool1, SideTool2, SideTool3, SideTool4, SideTool5, SideTool6,
     SideTool7, ToggleChatBrowser, ToggleMaximizeWorkbench, ToggleSidePane, ToggleTerminal,
@@ -473,12 +516,10 @@ const CODE_SETTLE: Duration = Duration::from_millis(150);
 /// How often the unread count is read again, and the Inbox's list while it is open.
 const INBOX_COUNT_POLL: Duration = Duration::from_secs(60);
 const INBOX_LIST_POLL: Duration = Duration::from_secs(8);
-/// The interface font, bundled with the app (main.rs).
-const FONT: &str = "DM Sans";
+/// The interface font (`tokens::UI_FONT`).
+const FONT: &str = crate::tokens::UI_FONT;
 use nexus_desktop_composer::PLACEHOLDER;
 const FIND_HINT: &str = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl K" };
-const BACK_HINT: &str = if cfg!(target_os = "macos") { "⌘[" } else { "Alt ←" };
-const FORWARD_HINT: &str = if cfg!(target_os = "macos") { "⌘]" } else { "Alt →" };
 /// How long the copy button shows its check.
 const COPIED_FOR: Duration = Duration::from_millis(1400);
 
@@ -665,17 +706,17 @@ pub struct Workspace {
     code_state: code_session::CodeSessionState,
     /// The Code session row under the pointer: its actions, and its card once the pointer rests.
     peek: session_peek::Peek,
-    /// New session opened before the projects were read: it picks Code or a chat again once they are
-    /// (`new_code.rs`, `settle_new_session`).
-    new_session_unsettled: bool,
+    /// New session while what it shows still loads: opened before the projects were read, and at a cold start before
+    /// the account (`cold_start.rs`).
+    home_load: cold_start::HomeLoad,
     /// This build's hold on the Code sessions (`code_run.rs`), shared by every window (`windows.rs`): `None` while the
     /// Nexus app owns them, and then the sessions are read-only here and `owner` says why.
     runner: Option<Rc<CodeRunner>>,
     /// The servers and the cloud machines (`machines.rs`), as the sidebar groups them.
     machine_source: Arc<crate::machines::Machines>,
     servers: Vec<crate::machines::ServerView>,
-    cloud_machines: Vec<crate::machines::CloudView>,
     /// Cloud on the Code screen: the new session's choice, its setup and repository, a machine's end (`cloud_view.rs`).
+    /// The cloud machines and what is on its way to their sessions are its model (`cloud_ui.sessions`).
     cloud_ui: cloud_view::CloudUi,
     /// A server's commands report here, as the runner's do (`runs.rs`).
     relay: futures::channel::mpsc::UnboundedSender<CodeEvent>,
@@ -757,7 +798,7 @@ pub struct Workspace {
     /// Passages of answers and their replies waiting over a Code session's composer (`stacked_replies.rs`).
     replies: stacked_replies::Replies,
     /// A sent message's files while they go up in pieces (`uploads.rs`).
-    uploading: Option<uploads::Uploading>,
+    uploading: Vec<uploads::Uploading>,
     file_drag: bool,
     dictation: MicState,
     /// A next prompt Gateway suggested after the last answer: the composer's placeholder, and Tab takes it.
@@ -816,9 +857,6 @@ pub struct Workspace {
     pending_links: Vec<String>,
     /// A tray row asked of a window still signing in: done once it is ready (`dispatch.rs`).
     tray_pending: Option<dispatch::TrayPlace>,
-    /// The launch's last place, a Code session of this computer, waiting for the store's first read in its scope
-    /// (`last_place.rs`).
-    last_place_waiting: Option<last_place::Waiting>,
     /// The sign-in page's view: its form and the sidebar's collapse onto it (`sign_in_view.rs`).
     sign_in: sign_in::SignInSlot,
     /// First-run onboarding: its saved state, the flow on screen and the welcome mark (`onboarding.rs`).
@@ -871,6 +909,12 @@ impl Workspace {
         let machines = source.machines;
         // The system's light or dark, kept for the next launch's first frame (`appearance.rs`).
         crate::appearance::seen(window.appearance());
+        // A theme's layout opens its tool once the window is up (`theme_layout.rs`). Not in the panel.
+        if !panel {
+            cx.defer_in(window, |this: &mut Self, window, cx| {
+                theme_layout::start(this, window, cx)
+            });
+        }
         // The saved choice, not the system's appearance, from the first frame: a text view lays out with the kit's colours.
         apply_kit_theme(
             Palette::is_dark(settings_view::saved_theme(), window.appearance()),
@@ -922,8 +966,10 @@ impl Workspace {
                 let changed = this.composer.edit(cx, |composer, _| {
                     let changed = picker_navigation::query_changed(&mut composer.picker.query, &query);
                     if changed {
+                        // The pane stays on the model in use when the search lists it, else the first match
+                        // (`panel_state.rs`, Searched): the next row sync puts the cursor there.
                         composer.picker.cursor = 0;
-                        composer.picker.cursor_on_open = false;
+                        composer.picker.cursor_on_open = true;
                         composer.picker.visible_rows.clear();
                         composer.picker.to_top();
                     }
@@ -953,6 +999,7 @@ impl Workspace {
                     this.activated(cx);
                 }
                 if !window.is_window_active() {
+                    crate::ui::clipboard::cancel_window(window.window_handle().window_id(), cx);
                     this.code_state.card_input.blur();
                     this.dismiss_cite(cx);
                 }
@@ -979,6 +1026,11 @@ impl Workspace {
         subscriptions.extend(Self::follow_projects(&projects_mode, cx));
         // The organization shown, and what leaves with it (`org_scope.rs`).
         subscriptions.extend(Self::follow_org(&org, cx));
+        // A bot deleted from its menu: its row and page go, with a notice (`sidebar_bot_menu.rs`).
+        subscriptions.extend(
+            bots.as_ref()
+                .map(|bots| sidebar_bot_menu::BotMenu::follow_bots(bots, window, cx)),
+        );
         // New session in a Gateway project follows its cloud default as statuses arrive (`cloud_default.rs`).
         subscriptions.push(cx.observe_in(&projects_mode, window, |this, _, window, cx| {
             this.follow_cloud_default(window, cx)
@@ -998,9 +1050,22 @@ impl Workspace {
         // A sign-in saved in Settings › Cloud: the new session's card shows the account the page saved, so a step the
         // person finished leaves the card without a restart (`pages/cloud.rs`).
         subscriptions.push(
+            cx.observe_global_in::<crate::pages::CloudSetupChanged>(window, |this, window, cx| {
+                if crate::cloud::get().is_some() && (this.cloud_ui.on || this.cloud_ui.account.is_some()) {
+                    this.load_cloud_account(window, cx);
+                }
+            }),
+        );
+        subscriptions.push(
             cx.observe_global_in::<crate::pages::CloudAccountSaved>(window, |this, window, cx| {
-                let account = cx.global::<crate::pages::CloudAccountSaved>().account.clone();
-                this.cloud_account_read(Ok(account), window, cx);
+                let saved = cx.global::<crate::pages::CloudAccountSaved>();
+                if saved.revision <= this.cloud_ui.account_revision
+                    || this.cloud_identity(cx).as_ref() != Some(&saved.owner)
+                {
+                    return;
+                }
+                this.cloud_ui.account_revision = saved.revision;
+                this.cloud_account_read(Ok(saved.account.clone()), window, cx);
                 cx.notify();
             }),
         );
@@ -1024,6 +1089,7 @@ impl Workspace {
         let usage_prompt = usage_prompt::UsagePrompt::mount(cx);
         let outside_prompt = outside_prompt::OutsidePrompt::mount(cx);
         let restart_prompt = restart_prompt::RestartPrompt::mount(&mut subscriptions, window, cx);
+        let remote_control_prompt = remote_control_prompt::RemoteControlPrompt::mount(&mut subscriptions, window, cx);
         let this = cx.entity().downgrade();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             nexus_desktop_core::signals::input(&usage::window_key(window));
@@ -1118,7 +1184,6 @@ impl Workspace {
                     if machine_waits
                         || matches!(&this.view, View::Code(view) if view.working_since.is_some())
                         || plans_stale
-                        || this.crew_clock_shown()
                         || this.cache_clock_ticking()
                         || awake_changed
                     {
@@ -1236,6 +1301,8 @@ impl Workspace {
                 this.on_code_view_event(event, cx)
             }),
         );
+        // Test windows are built signed in on the chat, as most fixtures expect: they are not a launch.
+        let home_first = cold_start::opens_home(panel, matches!(first_auth, Auth::SignedIn)) && !cfg!(test);
         let mut workspace = Workspace {
             returns: Default::default(),
 
@@ -1255,7 +1322,8 @@ impl Workspace {
             },
             #[cfg(test)]
             account_view_fixture: false,
-            view: View::Chat,
+            // Signed in at launch, the first frame is New session; the account's arrival opens it for real.
+            view: if home_first { View::NewCode } else { View::Chat },
             org_scope: org_scope::OrgWindow::new(org, projects_mode, bots),
             terminal_identity: None,
             title_bar,
@@ -1274,12 +1342,11 @@ impl Workspace {
             projects: Vec::new(),
             code_state: code_session::CodeSessionState::new(code_transcript, window),
             peek: session_peek::Peek::default(),
-            new_session_unsettled: false,
+            home_load: cold_start::HomeLoad::new(home_first, cx),
             runner: None,
             machine_source: machines.clone(),
             servers: machines.servers(),
-            cloud_machines: machines.cloud(),
-            cloud_ui: cloud_view::CloudUi::new(window, cx),
+            cloud_ui: cloud_view::CloudUi::new(machines.cloud(), window, cx),
             relay,
             _relay: relay_task,
             _machines: machines_task,
@@ -1303,6 +1370,8 @@ impl Workspace {
                 usage_prompt,
                 outside_prompt,
                 restart_prompt,
+                remote_control_prompt,
+                cx.new(|_| control_ask_prompt::ControlAskPrompt::default()),
             ),
             groups: Default::default(),
             session_anchor: None,
@@ -1331,7 +1400,7 @@ impl Workspace {
             draft: Default::default(),
             draft_slot: Default::default(),
             replies: stacked_replies::Replies::new(window, cx),
-            uploading: None,
+            uploading: Vec::new(),
             file_drag: false,
             dictation: MicState::new(),
             suggestion: None,
@@ -1382,7 +1451,6 @@ impl Workspace {
                 crate::links::launch_links()
             },
             tray_pending: None,
-            last_place_waiting: None,
             link_note: None,
             stash_menu: Default::default(),
             sign_in: sign_in::SignInSlot::new(&sign_in_url, window, cx),
@@ -1494,6 +1562,8 @@ impl Workspace {
                             Event::Inbox(_) => account_gateway.load_inbox(),
                             Event::NotificationSettings(_) => account_gateway.load_notification_settings(),
                             Event::MonthReport(_) => account_gateway.load_month_report(),
+                            // Through the window: theme sync off asks the account nothing.
+                            Event::ColourTheme(_) => self.load_colour_theme(),
                             Event::Tokens(_) => account_gateway.list_tokens(),
                             Event::Notifications { .. } if matches!(self.view, View::Inbox) => self.reload_inbox(),
                             Event::Library(_) if matches!(self.view, View::Library) => account_gateway
@@ -1538,6 +1608,9 @@ impl Workspace {
             }
             Event::SignedIn => {
                 self.gateway.accept_sign_in();
+                if matches!(self.auth, Auth::Waiting { .. }) {
+                    self.return_from_browser(window, cx);
+                }
                 let came_from_local = self.is_local() || self.local_mode.signing_in;
                 self.discard_private_terminals(cx);
                 // Another sign-in or organization: the pages kept loaded are the last one's.
@@ -1578,6 +1651,12 @@ impl Workspace {
                 // The last run's crash waits for a sign-in that can send it, in an app window.
                 if !self.panel {
                     self.take_crash(window, cx);
+                    let projects = self.runner.as_ref().map(|runner| runner.projects());
+                    let signed_in_at = crate::paths::signed_in_at(self.gateway.url());
+                    let prompt = &self.prompts.remote_control_prompt;
+                    prompt.update(cx, |prompt, cx| prompt.ask(projects.clone(), signed_in_at, cx));
+                    let asks = &self.prompts.control_ask_prompt;
+                    asks.update(cx, |prompt, cx| prompt.watch(projects, cx));
                 }
                 if let Some(account) = self.account_gateway() {
                     account.list_sessions();
@@ -1615,6 +1694,7 @@ impl Workspace {
                 let authority = self.pending_account_authority.take();
                 self.accept_navigation_identity(&account, cx);
                 self.gateway_account_authority = authority.filter(|authority| authority.current());
+                let new_owner = cloud_view::new_owner(self.org_scope.account(cx), &account);
                 // Another organization with no `SignedIn` before it: leave the old one here, and read the new one's.
                 if self
                     .org_scope
@@ -1627,12 +1707,11 @@ impl Workspace {
                         account.list_sessions();
                         account.load_inbox();
                     }
-                } else if self
-                    .org_scope
-                    .account(cx)
-                    .is_some_and(|before| before.user_id != account.user_id || before.person_id != account.person_id)
-                {
-                    self.onboarding.forget_plans();
+                } else if new_owner {
+                    if self.org_scope.account(cx).is_some() {
+                        self.onboarding.forget_plans();
+                    }
+                    self.forget_owner_cloud(cx);
                 }
                 // A view fixture still accepts the real read envelope and Account identity above.
                 // It does not start local Code resources or background account datasets.
@@ -1644,16 +1723,21 @@ impl Workspace {
                     });
                     return;
                 }
-                // Another organization, or the first account after a sign-out or a Gateway switch (`clear_session`).
-                let new_owner = cloud_view::new_owner(
-                    self.org_scope.account(cx).map(|before| before.org.as_str()),
-                    &account.org,
-                );
+                // The organization whose projects showed until now, from the account the window was last in: picks
+                // made before this read are its own. Read before anything below moves the scope to this account.
+                let drawn = self
+                    .org_scope
+                    .projects_mode
+                    .read(cx)
+                    .scope()
+                    .map(|scope| crate::models::projects_mode::scope_org(scope).to_string());
                 // An organization switch is another sign-in for the cloud machines.
                 if let Some(account) = self.account_gateway() {
                     account.update_workspace_services(false);
                 }
                 self.open_code_store(&account.org.clone(), window, cx);
+                // A handle rename leaves the organization's sessions and sidebar under the old handle: move them.
+                self.follow_org_rename(&account, window, cx);
                 let before = self.org_scope.account(cx).map(|account| account.org.clone());
                 self.account_read(before.as_deref(), &account.org);
                 // Projects on or off for this organization: its saved mode now, the probe's answer later.
@@ -1667,22 +1751,26 @@ impl Workspace {
                 {
                     self.reset_chat(cx);
                 }
+                // A launch drew New session ahead of its account: it lands as an idle window does, so the home opens
+                // for real with this organization's form (`cold_start.rs`).
+                if self.home_load.take_early() && matches!(self.view, View::NewCode) {
+                    self.set_view(View::Chat, cx);
+                }
                 // The panel is Ask Nexus: it stays on its chat and never lands on New session.
                 let idle = !self.panel && matches!(self.view, View::Chat) && self.open_chat.head(cx).id().is_none();
                 // The first account of the launch, which the dev hook below is for.
                 static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 let launch = !OPENED.swap(true, std::sync::atomic::Ordering::Relaxed);
-                let land = last_place::landing(
-                    before.as_deref(),
-                    &account.org,
-                    idle,
-                    launch || self.org_scope.had_account(cx),
-                );
-                self.load_groups(&account.org);
+                let land = last_place::lands(before.as_deref(), &account.org, idle);
+                self.load_groups(&account.org, drawn.as_deref());
                 if before.as_deref() != Some(account.org.as_str()) {
                     self.enter_org_accounts(&account.org, cx);
                 }
                 self.org_scope.entity.update(cx, |scope, cx| scope.enter(account, cx));
+                if let (Some(runner), Some(scope)) = (&self.runner, &self.code_scope) {
+                    self.set_session_setup_target(runner, scope, cx);
+                }
+
                 // Who may fix what, for the setup lines (`setup_fix.rs`).
                 self.read_setup_access(cx);
                 self.open_onboarding_plan(window, cx);
@@ -1694,8 +1782,9 @@ impl Workspace {
                 // After the account is the new organization's: the reload asks for its repositories and its answer is
                 // kept (`load_cloud_repos` guards on the account that is current when it answers).
                 if new_owner {
-                    self.reset_cloud_repos(window, cx);
+                    self.reload_owner_cloud(window, cx);
                 }
+                cloud_saved::SavedStarts::restore(self, window, cx);
                 // Not at a window's first account: its view reads what it needs as it opens.
                 if self.org_scope.had_account(cx)
                     && before.as_deref() != self.org_scope.account(cx).map(|account| account.org.as_str())
@@ -1787,20 +1876,13 @@ impl Workspace {
                     }
                     // A tray row asked of the window while it signed in (`dispatch.rs`), in place of its landing.
                     _ if self.tray_ready(window, cx) => {}
-                    // After a sign-in to another Gateway or organization, the window opens on its last place
-                    // there (`last_place.rs`), else on New session, which takes the remembered project.
+                    // At launch and after a sign-in to another Gateway or organization, the window opens on New
+                    // session, which takes the remembered project (`last_place.rs`).
                     // A switch with the Assistant open lands on the same view of this account.
                     _ if self.land_after_switch(window, cx) => {}
                     _ if restored_primary => {}
-                    _ => match land {
-                        Some(last_place::Landing::LastPlace) => {
-                            if !self.open_last_place(window, cx) {
-                                self.start_new_session(window, cx)
-                            }
-                        }
-                        Some(last_place::Landing::NewSession) => self.start_new_session(window, cx),
-                        None => {}
-                    },
+                    _ if land => self.start_new_session(window, cx),
+                    _ => {}
                 }
                 // Links that came to a window opened later (`windows.rs`), once its account is known.
                 for url in std::mem::take(&mut self.pending_links) {
@@ -2061,7 +2143,7 @@ impl Workspace {
                         self.library.note = Some(note);
                     }
                 } else {
-                    self.composer.edit(cx, |composer, _| composer.note = Some(note));
+                    self.composer.pass_note(note, cx);
                 }
             }
             Event::Library(lists) => {
@@ -2097,6 +2179,11 @@ impl Workspace {
             Event::NotificationSettings(channels) => self.channels_loaded(channels, cx),
             Event::MonthReport(report) => self.settings.month_report.read(report),
             Event::MonthReportSaved(report) => self.month_report_saved(report, cx),
+            Event::ColourTheme(answer) => {
+                theme_layout::read(self, &answer, window, cx);
+                self.colour_theme_read(answer, cx);
+            }
+            Event::ColourThemeSaved(saved) => self.colour_theme_saved(saved, cx),
             Event::Tokens(tokens) => self.tokens_loaded(tokens),
             Event::TokenCreated(made) => self.token_created(made, window, cx),
             Event::Created { .. }
@@ -2115,6 +2202,8 @@ impl Workspace {
             return;
         }
         self.update_code_blocker();
+        // Signed in: a send held for it goes (`held_send.rs`).
+        self.held_send_check(cx);
         self.sync_tray(cx);
         cx.notify();
     }
@@ -2153,9 +2242,6 @@ impl Workspace {
         self.code_state.diff_comments.clear();
         self.replies.clear();
         self.forget_assistant();
-        // The pick and the list belong to the account that is gone: a sign-in as someone else, or on another Gateway,
-        // starts from none.
-        self.cloud_ui.reset_repos();
         self.overlay.close_person_menu();
         self.code_list.cancel();
         self.code_scope = None;
@@ -2220,10 +2306,13 @@ impl Workspace {
         }
         let (gateway, events) = self.gateway.choose_gateway(&url, restore);
         // The other windows move to it too (`windows.rs`).
-        crate::windows::gateway_switched(cx, window.window_handle().window_id(), gateway.clone(), restore);
-        if let Some(runner) = &self.runner {
-            runner.set_gateway(&url, gateway.session_client());
-        }
+        crate::windows::gateway_switched(
+            cx,
+            window.window_handle().window_id(),
+            gateway.clone(),
+            restore,
+            self.runner.as_deref(),
+        );
         self.follow_gateway(gateway, events, window, cx, restore);
         Ok(())
     }
@@ -2282,6 +2371,7 @@ impl Workspace {
 
     /// The Nexus app's settings were saved here: the Code sessions this build runs use the new folders and prefix.
     fn settings_saved(&mut self, settings: &nexus_desktop_core::settings::Settings) {
+        self.slash.discovery.invalidate();
         crate::keep_awake::configure(settings);
         self.agent = nexus_desktop_core::agent::configured(
             settings.agents_api_url.as_deref(),
@@ -2304,16 +2394,21 @@ impl Workspace {
         let machines = self.machine_source.clone();
         self.servers = machines.servers();
         self.sidebar.edit(cx, |_, cx| cx.notify());
-        self.cloud_machines = machines.cloud();
-        self.settle_wakes();
+        self.cloud_event(crate::session_model::Event::Machines(machines.cloud()), cx);
         self.cloud_panel_follow(cx);
+        cloud_saved::SavedStarts::go_on(self);
+        cloud_saved::SavedStarts::sync(self);
+        self.cloud_ui.codex_pages.open_once(&self.view, cx);
         self.refresh_code(cx);
         cx.notify();
     }
 
     /// The window got the focus: what the unfocused polls skipped, read now.
     fn activated(&mut self, cx: &mut Context<Self>) {
-        if self.runner.is_none() {
+        if let Some(runner) = &self.runner {
+            runner.refresh_acp_sidebar_admission();
+            self.poll_custom_sidebar(false, cx);
+        } else {
             self.refresh_code(cx);
         }
         if let Some(account) = self.account_gateway() {
@@ -2345,6 +2440,16 @@ impl Workspace {
         if !self.navigation_allowed() {
             return;
         }
+        if nexus_workbench::local_acp::is_custom_thread_id(id) && !self.may_open_custom_session(id, cx) {
+            return;
+        }
+        // A cloud session still starting here opens where its messages wait.
+        if cloud_starts::CloudStarts::reopen(self, id, window, cx) {
+            return;
+        }
+        // Gateway keeps a cloud session's history under its own id: by the other (`cs_…`) it opens with no messages.
+        let key = self.session_key(id);
+        let id = key.id();
         if !self.journal.restoring {
             self.returns.clear();
             self.reopen_commands(id, cx);
@@ -2367,8 +2472,10 @@ impl Workspace {
             .map(Into::into)
             .unwrap_or_else(|| "Code session".into());
         self.open_chat.edit_head(cx, |head| head.set_title(title));
-        let view = View::Code(crate::workspace::code_view::new_code_view(id.to_string(), window, cx));
-        self.set_view(view, cx);
+        // A cloud session made here shows its first message until its machine records it.
+        let view = cloud_starts::CloudStarts::made_view(self, id, window, cx)
+            .unwrap_or_else(|| crate::workspace::code_view::new_code_view(id.to_string(), window, cx));
+        self.set_view(View::Code(view), cx);
         self.load_diff_comments(cx);
         self.sync_draft(window, cx);
         // The session opens ready for typing, as a chat does.
@@ -2386,9 +2493,8 @@ impl Workspace {
     /// the background service). Turned off, the service stops first, with its agents (`CodeRunner::shutdown`). Then
     /// this app starts again and this copy quits.
     pub(super) fn restart_for_service(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        const RUNNING: &str = "Code sessions are still running. Finish or stop them, then restart.";
         if let Some(runner) = &self.runner {
-            runner.reserve_update_restart().map_err(|_| RUNNING.to_string())?;
+            runner.reserve_update_restart()?;
         }
         let exe = std::env::current_exe().map_err(|error| format!("Couldn't find this app: {error}."))?;
         if let Some(runner) = self.runner.take() {
@@ -2441,6 +2547,7 @@ impl Workspace {
     }
 
     fn on_new_chat(&mut self, _: &NewChat, window: &mut Window, cx: &mut Context<Self>) {
+        self.org_scope.board_active = false;
         self.start_new_session(window, cx);
     }
 
@@ -2449,6 +2556,12 @@ impl Workspace {
     fn on_open_assistant(&mut self, _: &OpenAssistant, window: &mut Window, cx: &mut Context<Self>) {
         if self.panel || !self.agent || !matches!(self.auth, Auth::SignedIn) {
             cx.propagate();
+            return;
+        }
+        if let Some(board) = self.org_scope.active_board()
+            && board.has_private_pane(cx)
+        {
+            board.toggle_nexus(window, cx);
             return;
         }
         // Over typed text in the palette, Cmd+J hands the text off, as the palette's first row.
@@ -2509,6 +2622,25 @@ impl Workspace {
         }
     }
 
+    /// These controls belong to the window and sidebar, even when a Board covers the session.
+    fn dismiss_workspace_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if project_clone_here::CloneHere::escape(self, cx) || self.escape_overlay(window, cx) {
+            return true;
+        }
+        if self.pr_form.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if let Some(open) = self.rename.take() {
+            if open.target.is_row() {
+                self.restore_session_anchor(window, cx);
+            }
+            cx.notify();
+            return true;
+        }
+        self.finish_section_rename(true, cx)
+    }
+
     /// Esc and Tab, before the composer sees them: Esc closes the model menu or stops the answer, and Tab in an empty
     /// composer takes the suggestion. Otherwise the keys go on to the composer as usual.
     fn on_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
@@ -2547,6 +2679,18 @@ impl Workspace {
             return;
         }
         if self.crew_map_focused(window, cx) {
+            return;
+        }
+        // Let dialogs, drags and sidebar edits take Esc first. All other unhandled keys belong
+        // to the focused Board control. Never pass them on to the session behind it.
+        if self.overlay.is_none()
+            && let Some(board) = self.org_scope.active_board().cloned()
+        {
+            if (keystroke.key == "escape" && !keystroke.modifiers.modified() && self.dismiss_workspace_edit(window, cx))
+                || board.key(keystroke, window, cx)
+            {
+                cx.stop_propagation();
+            }
             return;
         }
         if matches!(self.view, View::Settings(_)) && self.settings_keystroke(keystroke, window, cx) {
@@ -2644,7 +2788,7 @@ impl Workspace {
                 self.detach_browser(window, cx)
             };
             if let Err(error) = moved {
-                self.composer.edit(cx, |composer, _| composer.note = Some(error.into()));
+                self.composer.pass_note(error, cx);
             }
             cx.stop_propagation();
             cx.notify();
@@ -2765,6 +2909,15 @@ impl Workspace {
             return;
         }
         if (launch_model || session_picker) && plain {
+            if acp_picker::custom_picker_session(self).is_some() {
+                match key {
+                    "escape" => self.dismiss_code_model_menu(window, cx),
+                    "up" | "down" | "enter" => {}
+                    _ => return,
+                }
+                cx.stop_propagation();
+                return;
+            }
             if local_picker
                 && key == "enter"
                 && !self
@@ -2779,30 +2932,14 @@ impl Workspace {
                 return; // Enter activates the focused local provider or model.
             }
             self.sync_model_rows(cx);
-            let panel = self.launch_panel(cx);
-            let rows = panel.rows;
-            // The agents that can't run here follow the models: the fold, then each agent while it is open. A calm
-            // panel ends with "More models" instead.
-            let missing = self.missing_panel_rows(cx);
-            let count = rows.len() + missing.len() + usize::from(panel.calm);
+            let calm = self.launch_panel(cx).calm;
+            // The panel's state machine (`panel_state.rs`): the arrows move what the pane shows and use nothing, Enter
+            // uses it and closes, and Esc goes back to the model in use before it closes.
             match key {
-                "up" | "down" => {
-                    let next = picker_navigation::step(self.composer.state(cx).picker.cursor, count, key == "down");
-                    self.composer.edit(cx, |composer, _| composer.picker.cursor = next);
-                    self.reveal_model_cursor(cx);
-                }
-                "right" if panel.calm && self.cursor_on_all_models(cx) => self.browse_all_models(cx),
-                "enter" if panel.calm && self.cursor_on_all_models(cx) => self.browse_all_models(cx),
-                "enter" => {
-                    if let Some(row) = rows.get(self.composer.state(cx).picker.cursor).cloned() {
-                        self.pick_model_row(row, window, cx);
-                    } else if let Some(row) = self.missing_at_cursor(rows.len(), &missing, cx) {
-                        self.pick_missing_row(row, window, cx);
-                    }
-                }
-                "escape" => {
-                    self.dismiss_code_model_menu(window, cx);
-                }
+                "up" | "down" => self.run_panel_event(PanelEvent::Step { down: key == "down" }, window, cx),
+                "right" if calm && self.cursor_on_all_models(cx) => self.browse_all_models(cx),
+                "enter" => self.run_panel_event(PanelEvent::Enter, window, cx),
+                "escape" => self.run_panel_event(PanelEvent::Escape, window, cx),
                 _ => return,
             }
             cx.stop_propagation();
@@ -2834,28 +2971,7 @@ impl Workspace {
             }
         }
         if plain && key == "escape" {
-            // Esc shuts whatever overlay or title field is open, and then leaves Settings. It never reaches a running
-            // turn's Stop or an approval's Deny while one is open (`escape_tests.rs`).
-            if self.escape_overlay(window, cx) {
-                cx.stop_propagation();
-                return;
-            }
-            // Then the pull request form under the top bar, as before it became a separate slot.
-            if self.pr_form.take().is_some() {
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            if let Some(open) = self.rename.take() {
-                if open.target.is_row() {
-                    self.restore_session_anchor(window, cx);
-                }
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            // A section's name being edited keeps its old one; a new section still empty goes away.
-            if self.finish_section_rename(true, cx) {
+            if self.dismiss_workspace_edit(window, cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -2938,7 +3054,7 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }
-            "escape" if self.esc_stops_turn() => {
+            "escape" if self.esc_stops_turn() && !acp_review::protects_turn(self, cx) => {
                 self.stop(window, cx);
                 cx.stop_propagation();
             }
@@ -3029,12 +3145,11 @@ impl Workspace {
             .when(show_navigation, |head| {
                 head.children(self.render_ide_explorer_toggle(palette, cx))
                     .when(!ide, |head| {
+                        let name = if open { "Hide sidebar" } else { "Show sidebar" };
                         head.child(
                             bar_button("toggle-sidebar", Lucide::PanelLeft, palette)
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(if open { "Hide sidebar" } else { "Show sidebar" })
-                                        .action(&ToggleSidebar, None)
-                                        .build(window, cx)
+                                .tip_icon_with(name, move |window, cx| {
+                                    Tooltip::new(name).action(&ToggleSidebar, None).build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                         )
@@ -3042,7 +3157,7 @@ impl Workspace {
                     .child(
                         bar_button("search", Lucide::Search, palette)
                             .when(!self.overlay.palette().is_some(), |button| {
-                                button.tooltip(|window, cx| {
+                                button.tip_icon_with("Search", |window, cx| {
                                     Tooltip::new("Search").action(&FindChat, None).build(window, cx)
                                 })
                             })
@@ -3051,7 +3166,7 @@ impl Workspace {
                     .when(!open, |head| {
                         head.child(
                             bar_button("title-new-chat", Lucide::SquarePen, palette)
-                                .tooltip(|window, cx| {
+                                .tip_icon_with("New session", |window, cx| {
                                     Tooltip::new("New session").action(&NewChat, None).build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| this.start_new_session(window, cx))),
@@ -3063,12 +3178,12 @@ impl Workspace {
                     .when(open, |head| head.child(div().flex_1()))
                     .child(
                         nav_button("back", Lucide::ArrowLeft, self.journal.can_go_back(), palette)
-                            .tooltip(|window, cx| Tooltip::new(format!("Back  {BACK_HINT}")).build(window, cx))
+                            .aria_label("Back")
                             .on_click(cx.listener(|this, _, window, cx| this.go(-1, window, cx))),
                     )
                     .child(
                         nav_button("forward", Lucide::ArrowRight, self.journal.can_go_forward(), palette)
-                            .tooltip(|window, cx| Tooltip::new(format!("Forward  {FORWARD_HINT}")).build(window, cx))
+                            .aria_label("Forward")
                             .on_click(cx.listener(|this, _, window, cx| this.go(1, window, cx))),
                     )
             });
@@ -3103,6 +3218,9 @@ impl Workspace {
                     })
                     .child(head)
                     .when(show_navigation, |bar| {
+                        if let Some(board) = self.org_scope.active_board() {
+                            return bar.child(board.heading());
+                        }
                         // The session's head holds the Workbench's open button while it is closed. The Workbench's
                         // head holds the close button when it is open.
                         // The title is a cached view of its own (`title_bar.rs`): typing in the composer leaves it as
@@ -3161,6 +3279,7 @@ impl Render for Workspace {
             return div()
                 .id("panel-text-menu")
                 .size_full()
+                .capture_action(|_: &gpui_kit::base::input::Copy, _, cx| crate::ui::clipboard::cancel(cx))
                 .child(usage::listener(self.panel, &self.view, window))
                 .child(crate::selection::release_ends_selection())
                 .child(self.render_panel(window, cx))
@@ -3217,7 +3336,9 @@ impl Render for Workspace {
         // The Workbench, and its head for the title bar when it is docked or maximized.
         let onboarding = matches!(self.auth, Auth::SignedIn) && self.onboarding.active();
         let show_navigation = self.workspace_open() && !onboarding;
-        let (side_pane, side_head) = if show_navigation {
+        let board = show_navigation && self.org_scope.active_board().is_some();
+        let board_workspace = show_navigation && channels::ChannelsOpen::available(self, cx);
+        let (side_pane, side_head) = if show_navigation && !board {
             self.render_side_pane(side_frame, palette, window, cx)
                 .map_or((None, None), |(pane, head)| (Some(pane), head))
         } else {
@@ -3226,7 +3347,7 @@ impl Render for Workspace {
         let side_maximized = side_frame.is_some_and(|frame| frame.expanded_at_rest());
         let ide = self.ide_active();
         // The bottom panel spans under the session and the Workbench; the IDE draws its own under its files.
-        let bottom = if ide || onboarding || !show_navigation {
+        let bottom = if ide || onboarding || !show_navigation || board {
             None
         } else {
             self.render_bottom_panel(palette, window, cx)
@@ -3236,6 +3357,11 @@ impl Render for Workspace {
         let body = match self.auth {
             // First-run onboarding, in place of the workspace (`onboarding.rs`).
             Auth::SignedIn if onboarding => self.render_onboarding(palette, window, cx),
+            Auth::SignedIn if board => h_flex()
+                .size_full()
+                .child(self.render_sidebar(cx))
+                .children(self.org_scope.active_board().map(channels::ChannelsOpen::element))
+                .into_any_element(),
             Auth::SignedIn | Auth::Local if ide => h_flex()
                 .size_full()
                 .child(self.render_ide(palette, window, side_pane, side_maximized, cx))
@@ -3303,6 +3429,7 @@ impl Render for Workspace {
             .key_context("Workspace")
             .relative()
             .track_focus(&self.focus)
+            .capture_action(|_: &gpui_kit::base::input::Copy, _, cx| crate::ui::clipboard::cancel(cx))
             .on_action(cx.listener(Self::on_new_chat))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_find_chat))
@@ -3377,13 +3504,27 @@ impl Render for Workspace {
             .when(!onboarding, |root| {
                 root.when(!ide, |root| root.children(self.render_pane_ground(look)))
                     .child(self.render_backdrop_layer(palette, cx))
-                    .when(!ide, |root| root.children(self.render_sidebar_card(look)))
+                    .when(board, |root| {
+                        let solid = palette.solid();
+                        root.child(div().absolute().inset_0().bg(if solid.dark {
+                            solid.background
+                        } else {
+                            solid.raised
+                        }))
+                    })
+                    .when(!ide && !board_workspace, |root| {
+                        root.children(self.render_sidebar_card(look))
+                    })
+                    .when(!ide && board_workspace, |root| {
+                        root.children(self.render_board_sidebar_ground(palette))
+                    })
             })
             .child(usage::listener(self.panel, &self.view, window))
             .child(crate::selection::release_ends_selection())
             .child(self.render_title_bar(side_head, side_maximized && !ide, show_navigation, palette, cx))
             .children(self.render_offline_strip(palette))
             .child(div().flex_1().min_h(px(0.)).child(body))
+            .children(acp_review::retry_card(self, cx).map(|card| self.dock_column().child(card)))
             .when(
                 self.overlay.person_menu() || self.overlay.attach_menu() || self.overlay.mic_menu(),
                 |root| {
@@ -3431,6 +3572,8 @@ impl Render for Workspace {
             .children(self.render_file_picker())
             .child(self.prompts.crash_prompt.clone())
             .child(self.prompts.usage_prompt.clone())
+            .child(self.prompts.remote_control_prompt.clone())
+            .child(self.prompts.control_ask_prompt.clone())
             .children(self.render_link_menu())
             .children(self.render_feedback())
             .children(self.render_new_bot())
@@ -3526,7 +3669,7 @@ impl Workspace {
     }
 }
 
-pub(crate) use crate::ui::buttons::{disclosure, glyph};
+pub(crate) use crate::ui::buttons::{disclosure, glyph, status_glyph};
 
 /// Back or forward: faint, and inert, when there is nowhere to go.
 fn nav_button(id: &'static str, icon: Lucide, enabled: bool, palette: Palette) -> Stateful<Div> {
@@ -3548,16 +3691,14 @@ impl Workspace {
     /// Inbox in the collapsed bar: with unread items, a 6px dot at the slot's corner in the Needs-you look.
     fn render_inbox_button(&self, palette: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let unread = self.inbox_state.unread;
+        let label = if unread > 0 {
+            format!("Inbox  {unread} unread")
+        } else {
+            "Inbox".to_string()
+        };
         bar_button("title-inbox", Lucide::Inbox, palette)
             .relative()
-            .tooltip(move |window, cx| {
-                let label = if unread > 0 {
-                    format!("Inbox  {unread} unread")
-                } else {
-                    "Inbox".to_string()
-                };
-                Tooltip::new(label).build(window, cx)
-            })
+            .tip_icon(label)
             .when(unread > 0, |button| {
                 button.child(
                     div()
@@ -3685,6 +3826,12 @@ fn apply_kit_theme(dark: bool, window: &mut Window, cx: &mut App) {
                 style.editor_active_line = active_line;
             }
         });
+    }
+    // The kit fills the clipped corners of scrolling Markdown tables with its Base background.
+    // Use the transcript's pane color so the fill follows the rounded border on the window's ground.
+    let pane = crate::frost::Look::now(&solid).veil.alpha(1.);
+    if cx.global::<gpui_kit::base::Theme>().tokens.colors.background != pane {
+        gpui_kit::base::Theme::global_mut(cx).tokens.colors.background = pane;
     }
 }
 
@@ -3848,6 +3995,19 @@ mod tests {
                 let style = &Theme::global(cx).highlight_theme.style;
                 assert_eq!(style.editor_gutter_background, Some(gpui_kit::transparent_black()));
                 assert_eq!(style.editor_active_line, Some(palette.hover));
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn markdown_table_corner_fill_uses_the_pane_color(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.add_empty_window().update(|window, cx| {
+            for dark in [true, false, true] {
+                super::apply_kit_theme(dark, window, cx);
+                let palette = crate::palette::Palette::solid_for(dark);
+                let pane = crate::frost::Look::now(&palette).veil.alpha(1.);
+                assert_eq!(gpui_kit::base::Theme::global(cx).tokens.colors.background, pane);
             }
         });
     }

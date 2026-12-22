@@ -20,7 +20,7 @@ use nexus_workbench::clone::{Source, github_key};
 use serde_json::{Value, json};
 
 use super::history::{HistoryPage, Page};
-use super::{CloudRepo, MACHINE_ONLY_FOR_A_SESSION};
+use super::{CloudRepo, MACHINE_ONLY_FOR_A_SESSION, bot_plan};
 
 /// Gateway's machine (`{id, name, sessionId, title, provider, size, state, error, createdAt, sleepingSince, queuedUntil,
 /// stopReason, hostOnline}`).
@@ -34,6 +34,9 @@ pub struct GatewayMachine {
     pub title: Option<String>,
     pub provider: String,
     pub size: String,
+    /// Its virtual CPUs and memory in GB (`vcpu`, `memoryGB`); None when Gateway does not say.
+    pub vcpu: Option<u32>,
+    pub memory_gb: Option<u32>,
     /// The screens' `CloudState` (`queued`, `creating`, `ready`, `sleeping`…).
     pub state: String,
     pub error: Option<String>,
@@ -52,10 +55,12 @@ pub struct GatewayMachine {
 /// Whether cloud machines can be used at all, as Gateway answered: the screens' `CloudAvailability`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unavailable {
-    /// 503 `cloud_unavailable`: this Gateway has no provider account.
+    /// 503 `cloud_unavailable`: this Gateway has no provider account. 503 `cloud_misconfigured`: the provider refuses
+    /// its key. Either way only an operator fixes it, and no wait retries it.
     Unconfigured,
-    /// 403: the person's role may not use cloud machines in this organization. An organization without cloud machines
-    /// (403 `cloud_not_enabled`) is [`Unavailable::Unconfigured`].
+    /// 403 `cloud_not_enabled`: cloud machines are off for this organization.
+    NotEnabled,
+    /// 403: the person's role may not use cloud machines in this organization.
     NotAllowed,
     /// No Nexus sign-in on this computer.
     SignedOut,
@@ -67,6 +72,7 @@ impl Unavailable {
     pub fn reason(&self) -> &'static str {
         match self {
             Unavailable::Unconfigured => "unconfigured",
+            Unavailable::NotEnabled => "not_enabled",
             Unavailable::NotAllowed => "not_allowed",
             Unavailable::SignedOut => "signed_out",
             Unavailable::Degraded => "degraded",
@@ -76,15 +82,30 @@ impl Unavailable {
     /// What a refused call means for availability, if anything.
     pub fn of(error: &Error) -> Option<Unavailable> {
         match error {
-            Error::Api { code, .. } if code == "cloud_unavailable" || code == "cloud_not_enabled" => {
-                Some(Unavailable::Unconfigured)
-            }
+            Error::Api { code, .. } if crate::UNUSABLE.contains(&code.as_str()) => Some(Unavailable::Unconfigured),
+            Error::Api { code, .. } if code == "cloud_not_enabled" => Some(Unavailable::NotEnabled),
             Error::Api { status: 403, .. } => Some(Unavailable::NotAllowed),
             Error::Api { status: 503, .. } => Some(Unavailable::Degraded),
             Error::Unauthorized(_) | Error::Api { status: 401, .. } => Some(Unavailable::SignedOut),
             _ => None,
         }
     }
+}
+
+/// Gateway's machine list: the machines, and why no new one can start, if so.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MachineList {
+    pub machines: Vec<GatewayMachine>,
+    pub unavailable: Option<Unavailable>,
+}
+
+/// The list's `unavailable`: the code a start is refused with. A Gateway that does not say, or a null, is no reason.
+fn list_unavailable(answer: &Value) -> Option<Unavailable> {
+    Some(match answer.get("unavailable")?.as_str()? {
+        "cloud_not_enabled" => Unavailable::NotEnabled,
+        "cloud_unavailable" | "cloud_misconfigured" => Unavailable::Unconfigured,
+        _ => Unavailable::Degraded,
+    })
 }
 
 /// The time Gateway sends as unix ms or RFC 3339, as unix ms.
@@ -94,6 +115,15 @@ fn time(value: Option<&Value>) -> Option<i64> {
         Value::String(text) => super::parse_time(text),
         _ => None,
     }
+}
+
+/// A positive whole number, such as a machine's `vcpu`; None when it is absent or not one.
+fn count(value: &Value, key: &str) -> Option<u32> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -106,7 +136,12 @@ impl GatewayMachine {
         Some(GatewayMachine {
             name: text(value, "name").unwrap_or_else(|| "Cloud".into()),
             provider: text(value, "provider").unwrap_or_else(|| "boat".into()),
-            size: text(value, "size").unwrap_or_else(|| Size::default().as_str().into()),
+            // boat names the size `type`: a Gateway that passes boat's machine through says it there.
+            size: text(value, "size")
+                .or_else(|| text(value, "type"))
+                .unwrap_or_else(|| Size::default().as_str().into()),
+            vcpu: count(value, "vcpu"),
+            memory_gb: count(value, "memoryGB"),
             state: text(value, "state").unwrap_or_else(|| "starting".into()),
             error: text(value, "error"),
             session_id: text(value, "sessionId").filter(|s| !s.is_empty()),
@@ -184,6 +219,13 @@ pub fn error(error: ClientError) -> Error {
                     status,
                     code,
                     message: "Cloud machines aren't available on this Nexus yet.".into(),
+                },
+                (503, "cloud_misconfigured") => Error::Api {
+                    status,
+                    code,
+                    message:
+                        "Cloud machines can't start: the cloud provider refused Nexus's account. Nexus must fix this."
+                            .into(),
                 },
                 (503, _) => Error::Api {
                     status,
@@ -344,9 +386,12 @@ impl GatewayCloud {
     }
 
     /// The person's machines in the current organization.
-    pub async fn list(&self) -> Result<Vec<GatewayMachine>> {
+    pub async fn list(&self) -> Result<MachineList> {
         let answer = self.client.get("/v1/cloud/machines").await.map_err(error)?;
-        machines_of(&answer)
+        Ok(MachineList {
+            machines: machines_of(&answer)?,
+            unavailable: list_unavailable(&answer),
+        })
     }
 
     /// The person's connected accounts and the organization's (`GET /v1/connections`): which connectors they
@@ -367,6 +412,18 @@ impl GatewayCloud {
         OwnRepos::from_json(&answer)
     }
 
+    /// The next of the person's bot runs that waits for their plan, started now; None when none can start.
+    pub(super) async fn claim_bot_run(&self, body: &Value) -> Result<Option<bot_plan::Claimed>> {
+        let answer = self.client.post(bot_plan::CLAIM, body.clone()).await.map_err(error)?;
+        // The client reads an empty answer (204) as an empty object.
+        if answer.get("run").is_none() {
+            return Ok(None);
+        }
+        serde_json::from_value(answer)
+            .map(Some)
+            .map_err(|_| Error::Other("Nexus's answer about the bot run did not read.".into()))
+    }
+
     pub async fn machine(&self, id: &str) -> Result<GatewayMachine> {
         let id = checked(id)?;
         let answer = self
@@ -378,8 +435,7 @@ impl GatewayCloud {
     }
 
     /// One page of thread `thread`'s history on machine `id`: the events the machine sent Gateway, readable
-    /// while it sleeps. Reading it never wakes the machine. A 404 (a Gateway without history yet, or a machine that is
-    /// not the person's) reads as nothing stored, so the app reads the machine as before.
+    /// while it sleeps. A 404 does not say whether the machine still exists or its history is empty.
     pub async fn history(&self, id: &str, thread: &str, page: Page, limit: usize) -> Result<HistoryPage> {
         let (id, thread) = (checked(id)?, checked(thread)?);
         let query = page.query(limit);
@@ -388,10 +444,7 @@ impl GatewayCloud {
             .map_err(error)
         {
             Ok(answer) => Ok(HistoryPage::from_json(&answer)),
-            Err(Error::NotFound) => Ok(HistoryPage {
-                enabled: true,
-                ..HistoryPage::default()
-            }),
+            Err(Error::NotFound) => Err(Error::Other("Nexus couldn't find this session's history.".into())),
             Err(error) => Err(error),
         }
     }
@@ -671,10 +724,35 @@ mod tests {
     }
 
     #[test]
+    fn the_list_says_why_no_machine_can_start() {
+        for (answer, unavailable) in [
+            (json!({ "machines": [] }), None),
+            (json!({ "machines": [], "unavailable": null }), None),
+            (json!([]), None),
+            (
+                json!({ "machines": [], "unavailable": "cloud_not_enabled" }),
+                Some(Unavailable::NotEnabled),
+            ),
+            (
+                json!({ "machines": [], "unavailable": "cloud_stopped" }),
+                Some(Unavailable::Degraded),
+            ),
+        ] {
+            assert_eq!(list_unavailable(&answer), unavailable, "{answer}");
+        }
+    }
+
+    #[test]
     fn refusals_say_why_and_keep_the_provider_codes() {
         let unavailable = error(core(503, "cloud_unavailable"));
         assert_eq!(Unavailable::of(&unavailable), Some(Unavailable::Unconfigured));
         assert!(!unavailable.is_retryable(), "no provider account is not a blip");
+        // The provider refused Gateway's key: an operator fixes it, so a start stops and says so instead of retrying.
+        let refused = error(core(503, "cloud_misconfigured"));
+        assert_eq!(Unavailable::of(&refused), Some(Unavailable::Unconfigured));
+        assert!(!refused.is_retryable() && !refused.heals(), "{refused:?}");
+        assert!(refused.to_string().contains("refused"), "{refused}");
+        assert!(!refused.to_string().contains("keeps trying"), "{refused}");
         let role = error(core(403, "forbidden"));
         assert_eq!(Unavailable::of(&role), Some(Unavailable::NotAllowed));
         assert!(role.to_string().contains("role"));
@@ -683,7 +761,7 @@ mod tests {
             not_enabled.to_string(),
             "Cloud machines are not turned on for this organization."
         );
-        assert_eq!(Unavailable::of(&not_enabled), Some(Unavailable::Unconfigured));
+        assert_eq!(Unavailable::of(&not_enabled), Some(Unavailable::NotEnabled));
         assert!(!not_enabled.is_retryable());
         assert_eq!(
             Unavailable::of(&error(core(401, "unauthorized"))),

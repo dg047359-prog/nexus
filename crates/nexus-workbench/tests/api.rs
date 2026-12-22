@@ -110,6 +110,18 @@ struct Setup {
     root: PathBuf,
 }
 
+pub(super) fn api_for(workbench: Workbench, home: PathBuf) -> Api {
+    Api::new(
+        workbench,
+        Arc::new(TestMachine {
+            home,
+            calls: Default::default(),
+            discoveries: Default::default(),
+            list_models: false,
+        }),
+    )
+}
+
 fn setup(name: &str) -> Setup {
     setup_with_models(name, false)
 }
@@ -481,6 +493,20 @@ async fn a_sessions_files_are_read_and_searched_inside_its_folder_only() {
             .is_err()
     );
 
+    std::fs::write(s.root.join("deck.pptx"), [0u8, 1, 2]).unwrap_or_else(|e| panic!("{e}"));
+    let deck = json!({ "threadId": id, "path": "../deck.pptx", "offset": 0 });
+    assert_eq!(
+        call(&s.api, "wb_file_preview", deck.clone()).await["status"],
+        "unsupported"
+    );
+    let mut copy = deck;
+    copy["copy"] = json!(true);
+    let copy = call(&s.api, "wb_file_preview", copy).await;
+    assert_eq!(
+        (&copy["status"], &copy["data"], &copy["offset"]),
+        (&json!("ready"), &json!("AAEC"), &json!(0))
+    );
+
     let found = call(&s.api, "wb_file_search", json!({ "threadId": id, "query": "hello" })).await;
     assert_eq!(
         found,
@@ -585,6 +611,74 @@ async fn mentioned_sessions_reach_the_agent_but_not_the_log() {
             .is_some_and(|t| t.contains("Heard: recall And") && t.contains("Title: Fix the login"))),
         "{events:?}"
     );
+    s.api.workbench().shutdown().await;
+    let _ = std::fs::remove_dir_all(s.root);
+}
+
+/// A start that asks for fast mode gets it where its agent and payer allow it (`driver::fast_allowed`): Claude Code on
+/// any payer, Codex only on the person's plan. A start that does not ask starts without it.
+#[tokio::test]
+async fn a_start_asks_for_fast_mode_where_its_payer_allows_it() {
+    let s = setup("start-fast");
+    let project = call(&s.api, "wb_project_add", json!({ "path": s.repo })).await;
+    let create = |agent: &str, fast: Value| {
+        json!({
+            "projectId": project["id"], "agent": agent, "model": null, "permissionMode": "default",
+            "effort": null, "via": "nexus", "text": "Hello", "images": [], "worktree": null, "fast": fast
+        })
+    };
+    for (agent, fast, started) in [
+        ("claude", json!(true), true),
+        ("claude", Value::Null, false),
+        ("codex", json!(true), false),
+    ] {
+        let created = call(&s.api, "wb_thread_create", create(agent, fast.clone())).await;
+        assert_eq!(created["fast"] == true, started, "{agent} {fast}");
+    }
+    s.api.workbench().shutdown().await;
+    let _ = std::fs::remove_dir_all(s.root);
+}
+
+/// A send whose answer was lost comes again with the same `messageId`: the agent is told once, and both answers name
+/// the id, so the sender knows this host keeps them.
+#[tokio::test]
+async fn a_message_sent_again_with_its_id_reaches_the_agent_once() {
+    let s = setup("send-once");
+    let project = call(&s.api, "wb_project_add", json!({ "path": s.repo })).await;
+    let created = call(
+        &s.api,
+        "wb_thread_create",
+        json!({
+            "projectId": project["id"], "agent": "claude", "model": null, "permissionMode": "default",
+            "effort": null, "via": "nexus", "text": "Hello", "images": [], "worktree": null
+        }),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap_or_default().to_string();
+    wait_for(&s.api, &id, |events| turn_ends(events).len() == 1).await;
+
+    let send = json!({ "threadId": id, "text": "Go on", "images": [], "messageId": "m_1" });
+    let first = call(&s.api, "wb_send", send.clone()).await;
+    let again = call(&s.api, "wb_send", send).await;
+    assert_eq!(
+        (&first["messageId"], &again["messageId"]),
+        (&json!("m_1"), &json!("m_1"))
+    );
+    let events = wait_for(&s.api, &id, |events| turn_ends(events).len() == 2).await;
+    let users: Vec<_> = events
+        .iter()
+        .filter(|e| e["event"]["kind"] == "user")
+        .filter_map(|e| e["event"]["text"].as_str())
+        .collect();
+    assert_eq!(users, ["Hello", "Go on"]);
+    // A send without an id answers as before.
+    let plain = call(
+        &s.api,
+        "wb_send",
+        json!({ "threadId": id, "text": "More", "images": [] }),
+    )
+    .await;
+    assert!(plain.is_null(), "{plain}");
     s.api.workbench().shutdown().await;
     let _ = std::fs::remove_dir_all(s.root);
 }
@@ -778,7 +872,7 @@ async fn overview_answers_as_the_code_page_reads_it() {
             "persistent": true,
             "agentSubscriptions": true,
             "executionIdentities": [],
-            "features": ["orchestration", "session-commands", "session-connection", "orchestration-controls", "session-start-choice", "project-clone", "project-dirs", "diff-sources", "project-files", "file-previews", "file-preview-pieces", "inline-media", "project-pin-archive", "side-chats", "side-chats-read-only", "move-to-worktree"],
+            "features": ["orchestration", "session-commands", "session-connection", "code-skills", "code-skills-mcp", "orchestration-controls", "session-start-choice", "session-start-place", "project-clone", "project-dirs", "folder-setup-run", "diff-sources", "project-files", "file-previews", "file-preview-pieces", "file-write", "inline-media", "project-pin-archive", "side-chats", "side-chats-read-only", "move-to-worktree", "send-once"],
             // The fixture's Sandbox switch is off, and no agy has run.
             "runFacts": { "sandbox": false, "autoOffered": null },
         })
@@ -796,7 +890,7 @@ fn pushes_name_each_event_and_carry_its_payload() {
         thread_id: "t1".into(),
         seq: 3,
         at: 1700,
-        event: WbEvent::Notice { text: "Hi".into() },
+        event: WbEvent::notice("Hi"),
     });
     assert_eq!(
         serde_json::to_value(Push::new(&event)).unwrap_or_default(),
@@ -1055,7 +1149,8 @@ fn stream_snapshot_fields_match_the_contract() {
 /// Every event kind the core writes is a member of contract.ts's `WbEvent`, and the other way round.
 #[test]
 fn every_event_kind_is_in_the_contract() {
-    let source = read("src/event.rs");
+    // The events live in the plain-data crate; workbench re-exports them (`src/event.rs`).
+    let source = read("../nexus-session-types/src/event.rs");
     let start = source.find("pub enum WbEvent {").expect("no WbEvent in event.rs");
     let body = &source[start..];
     let body = &body[..body.find("\n}").expect("WbEvent ends")];
@@ -1236,6 +1331,13 @@ async fn every_shared_command_takes_the_contracts_arguments() {
         ("wb_phone_invitation_cancel", json!({ "inviteId": "invite" })),
         ("wb_code_control", json!({})),
         ("wb_code_control_set", json!({ "enabled": false })),
+        ("wb_same_network_set", json!({ "on": false })),
+        ("wb_remote_control_answer", json!({ "accept": false })),
+        (
+            "wb_controller_answer",
+            json!({ "deviceId": "device", "answer": "decline" }),
+        ),
+        ("wb_remote_control_sign_out", json!({})),
         ("wb_control_recent", json!({ "threadId": t })),
         ("wb_overview", json!({})),
         ("wb_threads", json!({})),
@@ -1265,6 +1367,11 @@ async fn every_shared_command_takes_the_contracts_arguments() {
         ("wb_session_start_preference", json!({ "projectId": p })),
         ("wb_session_start_overrides", json!({ "clear": false })),
         ("wb_project_orchestration_set", json!({ "projectId": p, "on": true })),
+        ("wb_session_start_place", json!({ "projectId": p })),
+        (
+            "wb_session_start_place_set",
+            json!({ "projectId": p, "place": "local" }),
+        ),
         (
             "wb_session_start_preference_set",
             json!({ "projectId": p, "preference": "ask" }),
@@ -1273,6 +1380,7 @@ async fn every_shared_command_takes_the_contracts_arguments() {
             "wb_session_start_answer",
             json!({ "threadId": t, "requestId": "r", "choice": "here", "remember": false }),
         ),
+        ("wb_session_start_dismiss", json!({ "threadId": t, "requestId": "r" })),
         ("wb_app_action_undo", json!({ "token": "u_gone" })),
         (
             "wb_app_action_answer",
@@ -1284,6 +1392,7 @@ async fn every_shared_command_takes_the_contracts_arguments() {
             "wb_folder_setup_run_set",
             json!({ "folder": "/srv/shop", "run": { "atMs": 1, "status": "done", "exitCode": 0, "log": "" } }),
         ),
+        ("wb_folder_setup_run", json!({ "folder": "/srv/no-such-folder" })),
         ("wb_project_scripts", json!({ "projectId": p })),
         (
             "wb_project_scripts_set",
@@ -1333,6 +1442,10 @@ async fn every_shared_command_takes_the_contracts_arguments() {
         (
             "wb_file_media",
             json!({ "threadId": t, "path": "shot.png", "offset": 0 }),
+        ),
+        (
+            "wb_file_write",
+            json!({ "threadId": t, "path": "missing.rs", "expected": "", "text": "fn main() {}" }),
         ),
         ("wb_file_read", json!({ "threadId": t, "path": "src/main.rs" })),
         ("wb_file_search", json!({ "threadId": t, "query": "main" })),
@@ -1398,6 +1511,10 @@ async fn every_shared_command_takes_the_contracts_arguments() {
             "wb_thread_page",
             json!({ "threadId": t, "beforeSeq": null, "limit": 400 }),
         ),
+        (
+            "wb_session_result_snapshot",
+            json!({ "threadId": t, "childId": "child", "turnEndSeq": 42 }),
+        ),
         ("wb_search", json!({ "query": "words" })),
         ("wb_send", json!({ "threadId": t, "text": "hi", "images": [] })),
         (
@@ -1422,6 +1539,15 @@ async fn every_shared_command_takes_the_contracts_arguments() {
         ("wb_process_stop", json!({ "threadId": t, "pid": 1 })),
         ("wb_idle_holds", json!({})),
         ("wb_connection", json!({ "threadId": t })),
+        (
+            "wb_code_skills",
+            json!({ "target": "project", "projectId": p, "agent": "claude", "via": "subscription" }),
+        ),
+        ("wb_code_skills", json!({ "target": "session", "threadId": t })),
+        (
+            "wb_code_skills",
+            json!({ "target": "session", "threadId": t, "source": "mcp" }),
+        ),
         ("wb_compact", json!({ "threadId": t, "instructions": null })),
         ("wb_stop", json!({ "threadId": t })),
         ("wb_setup_stop", json!({ "threadId": t })),
@@ -1450,6 +1576,7 @@ async fn every_shared_command_takes_the_contracts_arguments() {
             "wb_detach_pull_requests",
             json!({ "threadId": t, "urls": ["https://github.com/example/repo/pull/8"] }),
         ),
+        ("wb_pushed_branches", json!({ "threadId": t })),
         (
             "wb_voice_call",
             json!({ "threadId": t, "call": { "startedAt": 1, "length": "40 s", "line": "40 s · 1 question",
@@ -1475,6 +1602,27 @@ async fn every_shared_command_takes_the_contracts_arguments() {
     }
     s.api.workbench().shutdown().await;
     let _ = std::fs::remove_dir_all(&s.root);
+}
+
+#[tokio::test]
+async fn a_result_snapshot_command_refuses_a_missing_parent_and_invalid_sequence() {
+    use nexus_workbench::session_results::snapshot::{CALL, Failure, Reply};
+
+    let s = setup("result-page");
+    let mut args = json!({ "threadId": "missing", "childId": "another", "turnEndSeq": 22 });
+    let response = s.api.call(CALL, args.clone()).await.expect("typed refusal");
+    assert_eq!(
+        serde_json::from_value::<Reply>(response).expect("parsed refusal"),
+        Err(Failure::Unavailable)
+    );
+    args["turnEndSeq"] = json!(-22);
+    assert!(
+        s.api
+            .call(CALL, args)
+            .await
+            .expect_err("negative turn sequence")
+            .starts_with("Invalid arguments")
+    );
 }
 
 /// A machine with no setup of its own answers `idle`, with the fields contract.ts's `CloudSetup` declares.
@@ -1692,6 +1840,34 @@ async fn project_commands_are_kept_per_project_over_the_wire() {
     let _ = std::fs::remove_dir_all(&s.root);
 }
 
+/// A server set up from the app runs the saved setup of the project at the folder there. A folder that is not there is
+/// refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_host_runs_the_saved_setup_of_the_folder_s_project() {
+    let s = setup("folder-setup-run");
+    let project = call(&s.api, "wb_project_add", json!({ "path": s.repo })).await;
+    let p = project["id"].clone();
+    call(
+        &s.api,
+        "wb_project_setup_set",
+        json!({ "projectId": p, "script": "echo ran; exit 3" }),
+    )
+    .await;
+    let run = call(&s.api, "wb_folder_setup_run", json!({ "folder": s.repo })).await;
+    assert_eq!(run["exitCode"], json!(3));
+    assert!(run["log"].as_str().is_some_and(|log| log.contains("ran")), "{run}");
+    let missing = s
+        .api
+        .call("wb_folder_setup_run", json!({ "folder": s.root.join("gone") }))
+        .await
+        .err()
+        .unwrap_or_default();
+    assert!(missing.starts_with("No folder at"), "{missing}");
+    s.api.workbench().shutdown().await;
+    let _ = std::fs::remove_dir_all(&s.root);
+}
+
 /// A new session that does not say gets subsessions from the computer's switch, on by default, never from its
 /// project's saved flag. One that says keeps its own choice.
 #[tokio::test]
@@ -1839,6 +2015,40 @@ async fn a_project_is_renamed_over_the_wire() {
     let _ = std::fs::remove_dir_all(&s.root);
 }
 
+/// A folder the person adds in the app (`own`) and the empty workspace start trusted for their own settings. A folder
+/// an agent's tool adds keeps the question, and adding a folder again never undoes Don't trust.
+#[tokio::test]
+async fn the_persons_own_projects_start_trusted() {
+    let s = setup("own-trust");
+    let trusted = |project: &Value| {
+        let id = project["id"].as_str().unwrap_or_default().to_string();
+        let api = &s.api;
+        async move { call(api, "wb_project_claude_trust", json!({ "projectId": id })).await["trusted"].clone() }
+    };
+    let by_tool = call(&s.api, "wb_project_add", json!({ "path": s.repo })).await;
+    assert_eq!(trusted(&by_tool).await, Value::Null);
+
+    let mine = s.root.join("mine");
+    std::fs::create_dir_all(&mine).unwrap_or_else(|e| panic!("{e}"));
+    let own = call(&s.api, "wb_project_add", json!({ "path": mine, "own": true })).await;
+    assert_eq!(trusted(&own).await, json!(true));
+
+    let default = call(&s.api, "wb_project_default", json!({})).await;
+    assert_eq!(trusted(&default).await, json!(true));
+
+    let id = by_tool["id"].clone();
+    call(
+        &s.api,
+        "wb_project_claude_trust_set",
+        json!({ "projectId": id, "trusted": false }),
+    )
+    .await;
+    let again = call(&s.api, "wb_project_add", json!({ "path": s.repo, "own": true })).await;
+    assert_eq!(trusted(&again).await, json!(false));
+    s.api.workbench().shutdown().await;
+    let _ = std::fs::remove_dir_all(&s.root);
+}
+
 /// `wb_project_clone` clones into the chosen folder under the machine's home, opens the clone as a project, and stops
 /// answering its progress once it ends.
 #[tokio::test]
@@ -1979,5 +2189,21 @@ async fn a_voice_calls_card_is_kept_in_the_sessions_log() {
         .collect();
     assert_eq!(calls, [&card], "one card, as written");
     api.workbench().shutdown().await;
+    let _ = std::fs::remove_dir_all(&s.root);
+}
+
+/// A read by an id this host does not have answered an empty session, so the app showed "Nothing in this session
+/// yet" for a session it had asked for by the wrong id. It says the session is not here.
+#[tokio::test]
+async fn a_read_of_a_session_this_host_does_not_have_says_so() {
+    let s = setup("unknown-read");
+    for (name, args) in [
+        ("wb_thread_page", json!({ "threadId": "cs_1", "limit": 10 })),
+        ("wb_thread_events", json!({ "threadId": "cs_1", "afterSeq": 0 })),
+    ] {
+        let error = s.api.call(name, args).await.expect_err(name).to_string();
+        assert!(error.contains("No such session: cs_1."), "{name}: {error}");
+    }
+    s.api.workbench().shutdown().await;
     let _ = std::fs::remove_dir_all(&s.root);
 }

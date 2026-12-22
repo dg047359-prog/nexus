@@ -11,20 +11,10 @@
 //! places: each opens its destination at its own section.
 
 use super::SettingsSection;
+#[cfg(test)]
 use crate::pages::PageExt as _;
 use crate::pages::PageId;
 use crate::pages::assistant_views::Part as AssistantPart;
-
-/// Where a setting is kept, as the Nexus app labels it (`SettingsScope`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Scope {
-    /// This computer only.
-    Device,
-    /// The person, on every computer.
-    You,
-    /// The organization.
-    Org,
-}
 
 /// A group of the nav (`SettingsGroupId`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,7 +183,6 @@ pub(super) struct Field {
     pub description: &'static str,
     pub anchor: &'static str,
     pub keywords: &'static [&'static str],
-    pub scope: Option<Scope>,
     /// The section here that draws it; None for a browser destination.
     pub section: Option<SettingsSection>,
 }
@@ -211,7 +200,6 @@ const fn field(
         description,
         anchor,
         keywords,
-        scope: None,
         section: Some(section),
     }
 }
@@ -226,13 +214,6 @@ const fn account_field(
     Field {
         account: Some(control),
         ..field(label, description, control.0, keywords, section)
-    }
-}
-
-const fn yours(field: Field) -> Field {
-    Field {
-        scope: Some(Scope::You),
-        ..field
     }
 }
 
@@ -406,26 +387,6 @@ impl Dest {
         }
     }
 
-    pub fn scope(self) -> Scope {
-        match self {
-            Dest::Preferences | Dest::Computer | Dest::KeepAwake | Dest::Privacy | Dest::LocalProviders => {
-                Scope::Device
-            }
-            Dest::Subscriptions
-            | Dest::ApiKeys
-            | Dest::Developer
-            | Dest::Devices
-            | Dest::Referrals
-            | Dest::Integrations
-            | Dest::Skills
-            | Dest::CloudMachines
-            | Dest::Installed
-            | Dest::Account
-            | Dest::Assistant => Scope::You,
-            _ => Scope::Org,
-        }
-    }
-
     pub fn description(self, visibility: &Visibility) -> &'static str {
         match self {
             Dest::Preferences => "How Nexus looks, alerts you and answers your keys on this device.",
@@ -442,7 +403,7 @@ impl Dest {
             }
             Dest::ApiKeys => "API keys that authenticate your tools and scripts against Gateway.",
             Dest::Developer => "Register a fork of a Nexus app and get its client ID.",
-            Dest::Devices => "The devices that can read your synced sessions, and pairing a new one.",
+            Dest::Devices => "The computers and phones signed in to your account.",
             Dest::Referrals => "Earn credit for your Personal account and track referral rewards.",
             Dest::Members => "People and their roles.",
             Dest::Teams => "Team membership and organization units.",
@@ -501,16 +462,7 @@ impl Dest {
                 "scopes",
                 "revoke",
             ],
-            Dest::Devices => &[
-                "encryption",
-                "end-to-end",
-                "pairing",
-                "trusted",
-                "qr code",
-                "revoke",
-                "browser",
-                "fingerprint",
-            ],
+            Dest::Devices => &["phone", "computer", "trusted", "revoke", "sign in"],
             Dest::Referrals => &["invite", "friend"],
             Dest::Members => &["users", "invite", "permissions", "access"],
             Dest::Teams => &["groups", "departments", "members"],
@@ -752,6 +704,22 @@ impl Dest {
                         S::Appearance,
                     ),
                     field(
+                        "Mark a found setting",
+                        "How a setting you pick in Search settings shows where it is, after the page moves to it.",
+                        super::found_mark_setting::ANCHOR,
+                        &[
+                            "highlight",
+                            "focus",
+                            "flash",
+                            "animation",
+                            "search result",
+                            "found",
+                            "jump",
+                            "trace",
+                        ],
+                        S::Appearance,
+                    ),
+                    field(
                         "Agent logos",
                         "Show which agent runs each session, as Claude's or Codex's mark.",
                         "agent-logos",
@@ -763,6 +731,13 @@ impl Dest {
                         "One line to type in, with the project, model and usage under it. Off: the classic box with its toolbar.",
                         "minimal-composer",
                         &["composer", "classic", "toolbar", "prompt box", "input", "compact"],
+                        S::Appearance,
+                    ),
+                    field(
+                        "Pin the prompt while scrolling",
+                        "Scrolled up in a session, the message being answered stays at the top. Click it to go back to it.",
+                        "pin-prompt",
+                        &["pinned", "sticky", "floating", "last message", "scroll", "transcript"],
                         S::Appearance,
                     ),
                     field(
@@ -780,7 +755,28 @@ impl Dest {
                         S::Shortcuts,
                     ),
                 ];
+                fields.push(field(
+                    "New design",
+                    "Show a column of tabs beside the selected list in the sidebar.",
+                    "new-design",
+                    &["sidebar", "rail", "tabs", "layout", "redesign", "beta"],
+                    S::Appearance,
+                ));
+                fields.push(field(
+                    "Section in New session",
+                    "Pick the section a new session goes in, beside its project.",
+                    "new-session-section",
+                    &["section", "group", "folder", "new session", "composer", "picker"],
+                    S::Appearance,
+                ));
                 if !visibility.personal {
+                    fields.push(field(
+                        "Show team in sidebar",
+                        "Show who on your team is online above your name in the sidebar.",
+                        "show-team",
+                        &["team", "presence", "teammates", "online", "sidebar", "members"],
+                        S::Appearance,
+                    ));
                     fields.push(account_field(
                         "Show when I'm online",
                         "Let teammates see when you have Nexus open, and what you are doing.",
@@ -800,20 +796,20 @@ impl Dest {
                 fields
             }
             Dest::CloudMachines => vec![
-                yours(field(
+                field(
                     "Servers",
                     "Run coding sessions on your own Linux machines.",
                     "servers",
                     &["ssh", "host", "remote"],
                     S::Page(PageId::Servers),
-                )),
-                yours(field(
+                ),
+                field(
                     "Cloud",
                     "Run sessions on a cloud machine that keeps going when your laptop sleeps.",
                     "cloud",
                     &["cloud machine", "sandbox", "remote", "sleep", "github"],
                     S::Page(PageId::Cloud),
-                )),
+                ),
             ],
             Dest::Computer => {
                 let mut fields = vec![
@@ -883,18 +879,18 @@ impl Dest {
                     ),
                     field(
                         "Wake-ups from finished commands",
-                        "Set how many watched commands can wake a session before you send a message.",
+                        "Unlimited by default. Set a number to limit how many watched commands can wake a session before you send a message.",
                         "watch-notice-limit",
                         &["watch", "wake", "notices"],
                         S::Page(PageId::Subsessions),
                     ),
-                    yours(field(
+                    field(
                         "Project setup scripts",
                         "Commands to run before a coding session starts.",
                         "setup-scripts",
                         &["install", "initialization", "setup"],
                         worktrees,
-                    )),
+                    ),
                     field(
                         "Global shortcut",
                         "Open Nexus from any app.",
@@ -928,6 +924,27 @@ impl Dest {
                         "Changes opens on each file the agent edits.",
                         "follow-edits",
                         &["changes", "diff", "auto open", "side pane", "follow"],
+                        app,
+                    ),
+                    field(
+                        "Watch pull requests",
+                        "Check each session's pull request in the background and tell you what needs fixing.",
+                        "watch-pull-requests",
+                        &[
+                            "pull request",
+                            "watch",
+                            "checks",
+                            "notifications",
+                            "needs you",
+                            "ci",
+                        ],
+                        app,
+                    ),
+                    field(
+                        "Settle merged sessions",
+                        "A session whose pull request merged moves to Settled on its own.",
+                        "settle-merged",
+                        &["pull request", "merged", "settle", "settled", "auto settle", "sidebar"],
                         app,
                     ),
                     field(
@@ -1181,6 +1198,10 @@ impl Dest {
                         ],
                         general,
                     ),
+                ]
+                .into_iter()
+                // Session sync is off in this build (`session_sync::AVAILABLE`): General does not show its rules.
+                .chain(nexus_workbench::session_sync::AVAILABLE.then(|| {
                     field(
                         "Synced coding sessions",
                         "Choose what leaves a person's computer when coding sessions sync.",
@@ -1194,8 +1215,9 @@ impl Dest {
                             "devices",
                         ],
                         general,
-                    ),
-                ]
+                    )
+                }))
+                .collect()
             }
             Dest::Data => {
                 vec![
@@ -1240,7 +1262,6 @@ impl Dest {
                     description: part.description(),
                     anchor: part.anchor(),
                     keywords: part.keywords(),
-                    scope: Some(Scope::You),
                     section: Some(S::AssistantView(part)),
                 })
                 .collect(),
@@ -1361,17 +1382,8 @@ impl SettingsSection {
             S::Page(PageId::Subscriptions) => "Connected plans",
             S::Page(PageId::Connectors) => "Your accounts",
             S::Page(PageId::ConnectorRules) => "Integrations",
-            S::Page(PageId::Agents) => "Coding agents",
+            S::Page(PageId::Agents) => crate::setup::agent::SETTINGS_PAGE,
             other => other.label(),
-        }
-    }
-
-    /// Where it is kept, when that differs from its page (the Nexus app's field scopes).
-    pub(super) fn scope(self) -> Scope {
-        match self {
-            S::Page(PageId::Servers) | S::Page(PageId::Cloud) => Scope::You,
-            S::Page(PageId::Subscriptions) | S::Page(PageId::Mcp) => Scope::Device,
-            other => other.dest().scope(),
         }
     }
 }
@@ -1646,6 +1658,8 @@ mod tests {
             dest,
             Dest::Account
                 | Dest::Assistant
+                // The device list and revoking a device are desktop settings; the web has no Devices page.
+                | Dest::Devices
                 | Dest::Slack
                 | Dest::ConnectorRules
                 | Dest::LocalProviders
@@ -1748,6 +1762,11 @@ mod tests {
         "commit-co-author",
         "watch-notice-limit",
         "minimal-composer",
+        "pin-prompt",
+        "found-setting",
+        "show-team",
+        "new-design",
+        "new-session-section",
         "import-setup",
         "browse",
     ];
@@ -1973,7 +1992,6 @@ mod tests {
     fn subsessions_is_a_section_of_this_computer() {
         let section = S::Page(PageId::Subsessions);
         assert_eq!(section.dest(), Dest::Computer);
-        assert_eq!(section.scope(), Scope::Device);
         assert_eq!(section.anchor(), "subsessions");
         let sections = Dest::Computer.nav_sections(&Visibility::all());
         let hooks = sections.iter().position(|s| *s == S::Page(PageId::Hooks)).unwrap();
@@ -2196,6 +2214,19 @@ mod tests {
         assert_eq!(Dest::Privacy.nav_sections(&Visibility::all()).len(), 2);
     }
 
+    /// One name for the page that holds the agents' setup: the sidebar row, the page heading, the section's own name
+    /// and the setup line's link. A person finds it by the name they read.
+    #[test]
+    fn the_setup_link_names_the_agents_page() {
+        let page = crate::setup::agent::SETTINGS_PAGE;
+        assert_eq!(Dest::Subscriptions.row_title(), page, "the sidebar row");
+        assert_eq!(Dest::Subscriptions.title(), page, "the page heading");
+        assert_eq!(S::Page(PageId::Agents).section_title(), page);
+        assert_eq!(PageId::Agents.label(), page);
+        assert_eq!(crate::setup::agent::SETTINGS_LINK, format!("{page} ›"));
+        assert!(Dest::Subscriptions.sections().contains(&S::Page(PageId::Agents)));
+    }
+
     /// Cloud and Servers left This computer for Cloud machines. Old links open them there.
     #[test]
     fn cloud_and_servers_open_under_cloud_machines() {
@@ -2221,7 +2252,6 @@ mod tests {
     #[test]
     fn the_assistant_page_and_its_views_open_inside_settings() {
         assert_eq!(Dest::Assistant.group(), Group::Account);
-        assert_eq!(Dest::Assistant.scope(), Scope::You);
         assert_eq!(Dest::Assistant.sections(), &[S::Assistant]);
         assert_eq!(
             Dest::Assistant.first_for(&Visibility::signed_out(false)),

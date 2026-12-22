@@ -15,8 +15,53 @@ use crate::palette::Palette;
 
 pub(super) use nexus_desktop_code_view::action_card::{ActionCard, ActionTarget};
 
-/// The card over the composer for `request`, the open session's oldest of `count`.
+/// The shared card over the composer. The caller supplies the decision handlers.
 pub(super) fn render_action_card(
+    action: &ActionCard,
+    target: &ActionTarget,
+    request: &ActionRequest,
+    count: usize,
+    palette: Palette,
+    mark: Option<AnyElement>,
+) -> Stateful<Div> {
+    let sending = action.sending();
+    let show_action = !matches!(
+        request.action.as_str(),
+        nexus_workbench::app_actions::mcp::ADD | nexus_workbench::app_actions::acp_setup::PROPOSE
+    );
+    let card_id = SharedString::from(format!(
+        "action-request-{}-{}-{sending}",
+        target.session, target.request
+    ));
+    let title = request.question.clone();
+    let head = match mark {
+        Some(mark) => nexus_desktop_ui::card_buttons::marked_card_head(mark, title).into_any_element(),
+        None => card_head(Lucide::TriangleAlert, title, palette).into_any_element(),
+    };
+    card(palette)
+        .id(card_id)
+        .track_focus(&action.focus)
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .child(div().flex_1().child(head))
+                .when(count > 1, |row| row.child(format!("{count} requests"))),
+        )
+        .child(div().text_color(palette.muted).child(request.detail.clone()))
+        .when(show_action, |card| {
+            card.child(
+                div()
+                    .text_color(palette.muted)
+                    .child(format!("This session's agent asks to run {}.", request.action)),
+            )
+        })
+        .when(action.missed(), |card| {
+            card.child(super::session_start::missed_line(palette))
+        })
+}
+
+/// The card over the composer for `request`, the open session's oldest of `count`.
+pub(super) fn render_app_action_card(
     action: &ActionCard,
     request: &ActionRequest,
     count: usize,
@@ -24,20 +69,14 @@ pub(super) fn render_action_card(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let sending = action.sending();
+    let mcp_setup = request.action == nexus_workbench::app_actions::mcp::ADD;
     let Some(target) = action.render_target(&request.id) else {
         return div().into_any_element();
     };
     let key = target.clone();
     let decline = target.clone();
     let approve = target.clone();
-    // Scope GPUI's pending mouse press to this card across redraws.
-    let card_id = SharedString::from(format!(
-        "action-request-{}-{}-{sending}",
-        target.session, target.request
-    ));
-    card(palette)
-        .id(card_id)
-        .track_focus(&action.focus)
+    render_action_card(action, target, request, count, palette, None)
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
             if let Some(choice) = this.code_state.card_input.answer(event, cx)
                 && !sending
@@ -45,22 +84,6 @@ pub(super) fn render_action_card(
                 this.answer_action_request(&key, choice == Preference::New, cx);
             }
         }))
-        .child(
-            h_flex()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .child(card_head(Lucide::TriangleAlert, request.question.clone(), palette)),
-                )
-                .when(count > 1, |row| row.child(format!("{count} requests"))),
-        )
-        .child(div().text_color(palette.muted).child(request.detail.clone()))
-        .child(
-            div()
-                .text_color(palette.muted)
-                .child(format!("This session's agent asks to run {}.", request.action)),
-        )
         .child(
             h_flex()
                 .gap(px(8.))
@@ -77,7 +100,13 @@ pub(super) fn render_action_card(
                     action.bind(
                         answer_button(
                             "action-approve",
-                            if sending { "Working…" } else { "Approve  Ctrl/⌘↵" },
+                            if sending {
+                                "Working…"
+                            } else if mcp_setup {
+                                "Save disabled  Ctrl/⌘↵"
+                            } else {
+                                "Approve  Ctrl/⌘↵"
+                            },
                             true,
                             !sending,
                             palette,
@@ -96,4 +125,4 @@ pub(super) fn render_action_card(
 
 #[cfg(test)]
 #[path = "action_card_tests.rs"]
-mod tests;
+pub(super) mod tests;

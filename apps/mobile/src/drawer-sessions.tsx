@@ -17,6 +17,7 @@ import { Icon } from "@/icon";
 import { RowLead } from "@/drawer-row-lead";
 import { NavIcon, NavRow, NavSection, SessionMark, SUBSESSION_INDENT } from "@/nav-row";
 import { RowMenu, type RowAction } from "@/row-menu";
+import { phoneSessions } from "@/phone-sessions";
 import { sessionDetail, sessionKey, sessionTitle, useHistoryTitles, type UnifiedSession } from "@/session-history";
 import { Sheet, SheetRow, SheetTitle } from "@/sheet";
 import { SwipeActions, type SwipeAction } from "@/swipe-actions";
@@ -62,6 +63,7 @@ export function DrawerSessions({
   current,
   onOpen,
   onSeeAll,
+  onLocked,
   onSyncedDeleted,
   onNewProject,
   chatActions,
@@ -92,6 +94,8 @@ export function DrawerSessions({
   current: (session: UnifiedSession) => boolean;
   onOpen: (session: UnifiedSession) => void;
   onSeeAll: () => void;
+  /** Opens the list of locked sessions, from Recents' "N locked sessions" row. */
+  onLocked: () => void;
   onSyncedDeleted: (id: string, title: string) => void;
   onNewProject: (computerId: string, projectName: string) => void;
   chatActions: (chat: ChatSessionSummary) => RowAction[];
@@ -162,11 +166,12 @@ export function DrawerSessions({
     } });
   };
   const pins = useSessionPins(core, drawerOpen, organization.pinned);
-  // A pinned session of a person you hid leaves the drawer too (`team-sessions.ts`).
+  // A pinned session of a person you hid leaves the drawer too (`team-sessions.ts`), and so does a computer's while the
+  // phone shows none (`phone-sessions.ts`).
   const { hidden } = useHiddenAuthors();
   const olderPins = useMemo(() => {
     const recentKeys = new Set(sessions.map(sessionKey));
-    return visibleSessions(pins.rows, hidden).filter((row) => !recentKeys.has(sessionKey(row)));
+    return phoneSessions(visibleSessions(pins.rows, hidden)).filter((row) => !recentKeys.has(sessionKey(row)));
   }, [pins.rows, sessions, hidden]);
   const pinTitles = useHistoryTitles(core, olderPins);
   const titles = { ...pinTitles, ...recentTitles };
@@ -393,7 +398,7 @@ export function DrawerSessions({
       ))}
       {groups.projects.length && grouping === "folder" ? <NavSection>Projects</NavSection> : null}
       {groups.projects.map(project)}
-      {groups.recent.length && grouping === "folder" ? <NavSection>Recents</NavSection> : null}
+      {(groups.recent.length || groups.locked) && grouping === "folder" ? <NavSection>Recents</NavSection> : null}
       {unconfirmed !== undefined && onConfirm ? (
         <>
           <Text style={[styles.note, { color: theme.muted }]} maxFontSizeMultiplier={ACCESSIBILITY_FONT_SCALE}>{UNCONFIRMED_TEXT}</Text>
@@ -417,6 +422,10 @@ export function DrawerSessions({
         </View>
       ) : null}
       {groups.recent.map(entry)}
+      {groups.locked ? (
+        <NavRow leading={<NavIcon name="lock" />} label={`${groups.locked} locked ${groups.locked === 1 ? "session" : "sessions"}`}
+          accessibilityHint="Shows your locked sessions" onPress={onLocked} />
+      ) : null}
       {cloudStale ? (
         <>
           <Text style={[styles.note, { color: theme.muted }]} maxFontSizeMultiplier={ACCESSIBILITY_FONT_SCALE} accessibilityLiveRegion="polite">{STALE}</Text>

@@ -1,7 +1,7 @@
 //! `nexus sessions send` through the shared terminal, the agent's only shell: a command the agent wrote gets its run's
 //! send token, so the CLI can send as the session. The person's own command does not, and no command ever gets the
 //! run's full grant token.
-mod support;
+use crate::support;
 use nexus_workbench::event::{PermissionMode, Sender};
 use nexus_workbench::orchestra::{SEND_TOKEN_VAR, TOKEN_VAR};
 use nexus_workbench::{Config, MessageStatus, OrchCode, Workbench};
@@ -111,6 +111,44 @@ async fn an_agents_terminal_command_sends_as_its_session_and_the_persons_cannot(
     let (text, from) = users(&events).last().cloned().expect("the carrying row");
     assert!(text.contains(">From the terminal.</nexus-message>"), "{text}");
     assert!(matches!(from, Some(Sender::Session { thread_id, .. }) if thread_id == lead.id));
+    s.workbench.shutdown().await;
+    let _ = std::fs::remove_dir_all(s.root);
+}
+
+/// `nexus sessions send` run again after the CLI stopped waiting reaches the first message: its key goes through the
+/// API, and the target gets the message once.
+#[tokio::test]
+async fn a_retried_send_with_its_key_delivers_once() {
+    let s = setup_with("inbox-send-key", bounded(), true, |config| Config {
+        terminal: true,
+        ..config
+    });
+    record_launches(&s);
+    let worker = root(&s, new_root(&s.project, "Worker")).await;
+    let lead = root(&s, new_root(&s.project, "Lead")).await;
+    let launch = launched(&s, |l| l.env.get("NEXUS_SESSION_ID") == Some(&json!(lead.id))).await;
+    let token = launch_var(&launch, SEND_TOKEN_VAR);
+    let api = crate::api::api_for(s.workbench.clone(), s.root.join("home"));
+    let send = || {
+        api.send_as_session(nexus_workbench::api::SendAsSessionArgs {
+            from: lead.id.clone(),
+            token: token.clone(),
+            thread_id: worker.id.clone(),
+            text: "Check the build.".into(),
+            key: Some("k1".into()),
+        })
+    };
+    let first = send().await.expect("sent");
+    let again = send().await.expect("the retry");
+    assert_eq!(again["messageId"], first["messageId"], "{first} {again}");
+    let events = wait_for(&s.workbench, &worker.id, |events| turn_ends(events).len() == 2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let events = s.workbench.events(&worker.id, 0).unwrap_or(events);
+    let carried = users(&events)
+        .iter()
+        .filter(|(text, _)| text.contains(">Check the build.</nexus-message>"))
+        .count();
+    assert_eq!(carried, 1);
     s.workbench.shutdown().await;
     let _ = std::fs::remove_dir_all(s.root);
 }

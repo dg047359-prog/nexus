@@ -18,11 +18,15 @@ use crate::machines::CloudView;
 pub(super) enum MenuPlace {
     /// On this computer.
     Here,
+    Custom,
     /// On a server reached over SSH.
     Server,
     /// On a cloud machine. `read`: the app has the session from its machine. `thread_known`: this device knows the
     /// session's id on its machine (`t_…`), so a change can reach it before it is read.
-    Cloud { read: bool, thread_known: bool },
+    Cloud {
+        read: bool,
+        thread_known: bool,
+    },
 }
 
 /// The menu's rows, as groups that show or not. Archive and Delete always show.
@@ -30,15 +34,22 @@ pub(super) enum MenuPlace {
 pub(super) struct MenuOffer {
     /// "Open": the stand-in row of a cloud session not read yet. A read row opens on a click.
     pub open: bool,
-    /// "Open in editor": a folder on this computer.
+    /// "Open in editor": a folder on this computer, or a server's folder over SSH in an editor that opens one
+    /// (`editors::remote_args`). Never a cloud machine's: the app reaches it with its own key at an address that
+    /// changes on each wake, which no editor can take (`machines/editor_target.rs`).
     pub open_editor: bool,
     /// Rename and Pin.
     pub change: bool,
     /// What needs the session as its machine reports it: Select, Copy branch name, Move to section, Snooze, Settle,
-    /// Fork, Share, Export, Archive with subsessions and the top bar's own rows.
+    /// Fork, Share, Export, the Archive page (with subsessions or not) and the top bar's own rows.
     pub read: bool,
+    /// Actions backed by the built-in session engine.
+    pub engine_actions: bool,
     /// "Keep awake": it holds this computer awake, so it means nothing for a cloud session.
     pub keep_awake: bool,
+    /// "Keep this machine awake" and "Put the machine to sleep": a cloud session's own machine
+    /// (`cloud_awake_menu.rs`).
+    pub cloud_awake: bool,
     /// "Copy session ID": Gateway's id of a cloud session.
     pub copy_id: bool,
 }
@@ -51,7 +62,19 @@ pub(super) fn offer(place: MenuPlace, in_title: bool) -> MenuOffer {
             open_editor: true,
             change: true,
             read: true,
+            engine_actions: true,
             keep_awake: true,
+            cloud_awake: false,
+            copy_id: false,
+        },
+        MenuPlace::Custom => MenuOffer {
+            open: false,
+            open_editor: false,
+            change: true,
+            read: true,
+            engine_actions: false,
+            keep_awake: false,
+            cloud_awake: false,
             copy_id: false,
         },
         MenuPlace::Cloud { read: true, .. } => MenuOffer {
@@ -59,7 +82,9 @@ pub(super) fn offer(place: MenuPlace, in_title: bool) -> MenuOffer {
             open_editor: false,
             change: true,
             read: true,
+            engine_actions: true,
             keep_awake: false,
+            cloud_awake: true,
             copy_id: true,
         },
         MenuPlace::Cloud {
@@ -71,7 +96,9 @@ pub(super) fn offer(place: MenuPlace, in_title: bool) -> MenuOffer {
             open_editor: false,
             change: thread_known,
             read: false,
+            engine_actions: false,
             keep_awake: false,
+            cloud_awake: true,
             copy_id: true,
         },
     }

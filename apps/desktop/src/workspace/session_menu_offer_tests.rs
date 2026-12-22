@@ -15,8 +15,15 @@ fn a_session_on_this_computer_or_a_server_keeps_every_row() {
         for in_title in [false, true] {
             let rows = offer(place, in_title);
             assert!(rows.open_editor && rows.keep_awake && rows.change && rows.read);
-            assert!(!rows.open && !rows.copy_id);
+            assert!(!rows.open && !rows.copy_id && !rows.cloud_awake);
         }
+    }
+}
+
+#[test]
+fn a_server_session_opens_in_an_editor_over_ssh() {
+    for in_title in [false, true] {
+        assert!(offer(MenuPlace::Server, in_title).open_editor);
     }
 }
 
@@ -32,8 +39,12 @@ fn a_cloud_session_never_offers_this_computers_editor_or_its_sleep() {
     ] {
         for in_title in [false, true] {
             let rows = offer(place, in_title);
-            assert!(!rows.open_editor, "{place:?}: Open in editor fails for a cloud session");
+            assert!(
+                !rows.open_editor,
+                "{place:?}: no editor can reach a cloud machine's changing address"
+            );
             assert!(!rows.keep_awake, "{place:?}: Keep awake holds this computer");
+            assert!(rows.cloud_awake, "{place:?}: its own machine's hold and sleep");
             assert!(rows.copy_id, "{place:?}: its Gateway id can be copied");
         }
     }
@@ -66,10 +77,11 @@ fn an_unread_cloud_session_offers_what_works_without_its_machine() {
 fn a_stand_in_carries_gateway_s_id_title_and_machine() {
     let machine = crate::machines::CloudView {
         id: "cm_1".into(),
-        name: "cm_1".into(),
         info: crate::cloud::CloudInfo {
             provider: "nexus".into(),
             size: "small".into(),
+            vcpu: None,
+            memory_gb: None,
             state: crate::cloud::CloudState::Sleeping,
             error: None,
             sleeping_since: None,
@@ -90,4 +102,15 @@ fn a_stand_in_carries_gateway_s_id_title_and_machine() {
     assert_eq!(session.machine.as_deref(), Some("cm_1"));
     assert!(!session.archived && !session.pinned && session.branch.is_none());
     assert!(session.parent.is_none() && !session.has_worktree);
+}
+
+#[test]
+fn a_custom_session_menu_keeps_local_changes_and_omits_engine_actions() {
+    for in_title in [false, true] {
+        let custom = offer(MenuPlace::Custom, in_title);
+        let builtin = offer(MenuPlace::Here, in_title);
+        assert!(custom.change && custom.read);
+        assert!(builtin.engine_actions && builtin.open_editor && builtin.keep_awake);
+        assert!(!custom.engine_actions && !custom.open_editor && !custom.keep_awake);
+    }
 }

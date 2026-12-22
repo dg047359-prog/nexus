@@ -6,7 +6,7 @@ use nexus_resources::breakdown::Usage;
 use nexus_workbench::idle_hold::Hold;
 
 use crate::host::SessionRow;
-use crate::session_rules::{below, held};
+use crate::session_rules::{below_in, children, held};
 
 /// What a person can act on, from what the workbench knows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,7 +61,12 @@ pub fn hold_words(hold: Hold) -> Option<String> {
         Hold::Keeps { commands, .. } if commands > 0 => Some(format!("keeps {}", count(commands, "command"))),
         Hold::Keeps { crew: true, .. } => Some("keeps its crew".into()),
         Hold::Keeps { watched: true, .. } => Some("keeps a watched command".into()),
-        Hold::Keeps { stops_in_ms, .. } | Hold::Idle { stops_in_ms } => Some(stops_in(stops_in_ms)),
+        Hold::Keeps {
+            stops_in_ms: Some(ms), ..
+        }
+        | Hold::Idle { stops_in_ms: ms } => Some(stops_in(ms)),
+        // Only a watched command leaves no time, and the arm above names it.
+        Hold::Keeps { stops_in_ms: None, .. } => Some("keeps a watched command".into()),
     }
 }
 
@@ -86,9 +91,13 @@ pub fn count(n: usize, noun: &str) -> String {
 
 /// The row's second line: "Nexus · nexus/k3f9 · 2 subsessions".
 pub fn detail(row: &SessionRow, rows: &[SessionRow]) -> String {
+    detail_with(row, crate::session_rules::below(&row.id, rows).len())
+}
+
+/// [`detail`] with its subsessions already counted.
+pub fn detail_with(row: &SessionRow, subsessions: usize) -> String {
     let mut parts = vec![row.project.clone()];
     parts.extend(row.branch.clone());
-    let subsessions = below(&row.id, rows).len();
     if subsessions > 0 {
         parts.push(count(subsessions, "subsession"));
     } else if row.background > 0 {
@@ -213,6 +222,8 @@ pub struct Line {
     pub row: SessionRow,
     pub state: State,
     pub detail: String,
+    /// The sessions below it, at any depth.
+    pub subsessions: usize,
     /// Its use with its subsessions; zero when no process runs.
     pub usage: Usage,
     /// Whether `usage` is known yet.
@@ -237,8 +248,10 @@ pub struct Inputs<'a> {
 
 /// Every listed session, before the filter and find.
 pub fn lines(inputs: &Inputs) -> Vec<Line> {
+    let children = children(inputs.rows);
     held(inputs.rows)
         .map(|row| {
+            let subsessions = below_in(&row.id, &children).len();
             let state = State::of(row, inputs.holds);
             let reading = match inputs.measuring {
                 _ if !state.live() => Reading::Known,
@@ -253,7 +266,8 @@ pub fn lines(inputs: &Inputs) -> Vec<Line> {
             Line {
                 row: row.clone(),
                 state,
-                detail: detail(row, inputs.rows),
+                detail: detail_with(row, subsessions),
+                subsessions,
                 usage: if state.live() {
                     inputs.usage.get(&row.id).copied().unwrap_or_default()
                 } else {
@@ -289,14 +303,32 @@ fn state_rank(state: State) -> u8 {
 
 /// How many lines each filter keeps.
 pub fn counts(lines: &[Line]) -> [usize; 4] {
-    Filter::ALL.map(|filter| lines.iter().filter(|line| filter.keeps(line.state)).count())
+    counts_of(lines.iter().map(|line| line.state))
+}
+
+/// How many of `states` each filter keeps, in one pass.
+pub fn counts_of(states: impl Iterator<Item = State>) -> [usize; 4] {
+    let mut counts = [0; 4];
+    for state in states {
+        for (ix, filter) in Filter::ALL.into_iter().enumerate() {
+            counts[ix] += usize::from(filter.keeps(state));
+        }
+    }
+    counts
+}
+
+impl AsRef<Line> for Line {
+    fn as_ref(&self) -> &Line {
+        self
+    }
 }
 
 /// The lines `filter` keeps whose title, project or branch holds `find` (any case), in `sort` order. No sort orders
-/// them by state, then by Last active.
-pub fn shown(mut lines: Vec<Line>, filter: Filter, find: &str, sort: Option<Sort>) -> Vec<Line> {
+/// them by state, then by Last active. The lines may be shared (`Rc<Line>`), so sorting moves no line.
+pub fn shown<L: AsRef<Line>>(mut lines: Vec<L>, filter: Filter, find: &str, sort: Option<Sort>) -> Vec<L> {
     let find = find.trim().to_lowercase();
     lines.retain(|line| {
+        let line = line.as_ref();
         filter.keeps(line.state)
             && (find.is_empty()
                 || [Some(&line.row.title), Some(&line.row.project), line.row.branch.as_ref()]
@@ -305,12 +337,15 @@ pub fn shown(mut lines: Vec<Line>, filter: Filter, find: &str, sort: Option<Sort
                     .any(|text| text.to_lowercase().contains(&find)))
     });
     match sort {
-        None => lines.sort_by_key(|line| (state_rank(line.state), std::cmp::Reverse(line.row.updated_at))),
-        Some(Sort::Memory) => lines.sort_by_key(|line| std::cmp::Reverse(line.usage.rss_mb)),
-        Some(Sort::Cpu) => lines.sort_by(|a, b| b.usage.cpu.total_cmp(&a.usage.cpu)),
-        Some(Sort::Worktree) => lines.sort_by_key(|line| std::cmp::Reverse(line.worktree.unwrap_or(0))),
-        Some(Sort::LastActive) => lines.sort_by_key(|line| std::cmp::Reverse(line.row.updated_at)),
-        Some(Sort::Name) => lines.sort_by_cached_key(|line| line.row.title.to_lowercase()),
+        None => lines.sort_by_key(|line| {
+            let line = line.as_ref();
+            (state_rank(line.state), std::cmp::Reverse(line.row.updated_at))
+        }),
+        Some(Sort::Memory) => lines.sort_by_key(|line| std::cmp::Reverse(line.as_ref().usage.rss_mb)),
+        Some(Sort::Cpu) => lines.sort_by(|a, b| b.as_ref().usage.cpu.total_cmp(&a.as_ref().usage.cpu)),
+        Some(Sort::Worktree) => lines.sort_by_key(|line| std::cmp::Reverse(line.as_ref().worktree.unwrap_or(0))),
+        Some(Sort::LastActive) => lines.sort_by_key(|line| std::cmp::Reverse(line.as_ref().row.updated_at)),
+        Some(Sort::Name) => lines.sort_by_cached_key(|line| line.as_ref().row.title.to_lowercase()),
     }
     lines
 }
@@ -325,8 +360,12 @@ pub struct Figures {
     /// Memory the listed sessions use, with their subsessions (MB).
     pub memory_mb: u64,
     pub memory_total_mb: u64,
-    /// Percent of all CPUs busy over the last minute.
+    /// Memory in use on the whole computer (MB): the total less what is available.
+    pub memory_computer_mb: u64,
+    /// Percent of all CPUs the listed sessions use, with their subsessions: the sum of the rows. None before a sample.
     pub cpu: Option<f32>,
+    /// Percent of all CPUs busy on the whole computer, over the same samples.
+    pub cpu_computer: f32,
     pub cores: u32,
 }
 
@@ -337,16 +376,69 @@ impl Figures {
         }
         (self.memory_mb as f32 / self.memory_total_mb as f32 * 100.).min(100.)
     }
+
+    /// Percent of the computer's memory in use, by everything.
+    pub fn memory_computer_share(&self) -> f32 {
+        if self.memory_total_mb == 0 {
+            return 0.;
+        }
+        (self.memory_computer_mb as f32 / self.memory_total_mb as f32 * 100.).min(100.)
+    }
+
+    /// The memory meter's parts, 0 to 1: the sessions' share, then what else the computer holds.
+    pub fn memory_meter(&self) -> [f32; 2] {
+        let sessions = self.memory_share();
+        let rest = (self.memory_computer_share() - sessions).max(0.);
+        [sessions / 100., rest / 100.]
+    }
+
+    /// The words beside the sessions' memory: "18% of 30.7 GB · computer 62%".
+    pub fn memory_caption(&self) -> String {
+        if self.memory_total_mb == 0 {
+            return String::new();
+        }
+        format!(
+            "{} of {} · computer {}",
+            percent(self.memory_share()),
+            memory_words(self.memory_total_mb),
+            percent(self.memory_computer_share())
+        )
+    }
+
+    /// The CPU meter's parts, 0 to 1: the sessions' share, then what else keeps the computer busy.
+    pub fn cpu_meter(&self) -> [f32; 2] {
+        let sessions = self.cpu.unwrap_or(0.).clamp(0., 100.);
+        let rest = (self.cpu_computer.min(100.) - sessions).max(0.);
+        [sessions / 100., rest / 100.]
+    }
+
+    /// The words beside the sessions' CPU: "of 16 cores · computer 54%".
+    pub fn cpu_caption(&self) -> String {
+        if self.cpu.is_none() || self.cores == 0 {
+            return String::new();
+        }
+        format!("of {} cores · computer {}", self.cores, percent(self.cpu_computer))
+    }
 }
 
-/// The figures from the session list and the lines' numbers.
-pub fn figures(rows: &[SessionRow], lines: &[Line], memory_total_mb: u64, cpu: Option<f32>, cores: u32) -> Figures {
+/// The figures from the session list and the lines' numbers. `computer` is the whole computer's CPU, None before a
+/// sample.
+pub fn figures(
+    rows: &[SessionRow],
+    lines: &[Line],
+    memory_total_mb: u64,
+    memory_available_mb: u64,
+    computer: Option<f32>,
+    cores: u32,
+) -> Figures {
     Figures {
         working: rows.iter().filter(|row| row.working).count(),
         loaded: rows.iter().filter(|row| row.working || row.live).count(),
         memory_mb: lines.iter().map(|line| u64::from(line.usage.rss_mb)).sum(),
         memory_total_mb,
-        cpu,
+        memory_computer_mb: memory_total_mb.saturating_sub(memory_available_mb),
+        cpu: computer.map(|_| lines.iter().map(|line| line.usage.cpu).sum::<f32>() / cores.max(1) as f32),
+        cpu_computer: computer.unwrap_or(0.),
         cores,
     }
 }

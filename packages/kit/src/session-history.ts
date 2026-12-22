@@ -34,9 +34,12 @@ interface Queue { cursor: string | undefined; done: boolean; rows: UnifiedSessio
 const queue = (): Queue => ({ cursor: undefined, done: false, rows: [] });
 const cancelled = () => Object.assign(new Error("Session history loading was cancelled."), { name: "AbortError" });
 
-/** Both sources are activity ordered. Retained buffers prevent a mixed page from skipping unused source rows. */
-export function createUnifiedHistory(core: Pick<CoreClient, "chatSessions" | "activeSyncedThreads">, includeTeam = false) {
-  const enabled: HistorySource[] = includeTeam ? ["chat", "synced", "team"] : ["chat", "synced"];
+/**
+ * Both sources are activity ordered. Retained buffers prevent a mixed page from skipping unused source rows. With
+ * `synced` false, chats only: no computer session is read, the person's or the team's.
+ */
+export function createUnifiedHistory(core: Pick<CoreClient, "chatSessions" | "activeSyncedThreads">, includeTeam = false, synced = true) {
+  const enabled: HistorySource[] = !synced ? ["chat"] : includeTeam ? ["chat", "synced", "team"] : ["chat", "synced"];
   const empty = (): Record<HistorySource, Queue> => ({ chat: queue(), synced: queue(), team: queue() });
   let sources = empty();
   let seen = new Set<string>();
@@ -111,7 +114,33 @@ export function createUnifiedHistory(core: Pick<CoreClient, "chatSessions" | "ac
     return { sessions, errors, more: errors.length > 0 || enabled.some((source) => current[source].rows.length > 0 || !current[source].done) };
   };
 
+  /**
+   * Computer sessions past what `next` returned that `keep` matches, read ahead without moving the pager: the rest of
+   * the last page read, then up to `pages` more, whatever each holds, until the cursor ends or repeats.
+   */
+  const ahead = async ({ keep, pages = 5, limit = 50, signal }: { keep: (session: UnifiedSession) => boolean; pages?: number; limit?: number; signal?: AbortSignal }): Promise<UnifiedSession[]> => {
+    const reading = generation;
+    const check = () => { if (signal?.aborted || reading !== generation) throw cancelled(); };
+    const found = new Map<string, UnifiedSession>();
+    for (const source of enabled.filter((each) => each !== "chat")) {
+      let rows = sources[source].rows;
+      let cursor = sources[source].done ? undefined : sources[source].cursor;
+      const cursors = new Set<string>();
+      for (let read = 0; ; read++) {
+        for (const row of rows) if (keep(row) && !seen.has(sessionKey(row))) found.set(sessionKey(row), row);
+        if (!cursor || cursors.has(cursor) || read >= pages) break;
+        cursors.add(cursor);
+        const page = await core.activeSyncedThreads({ cursor, limit, ...(source === "team" ? { scope: "team" } : {}) }, signal);
+        check();
+        rows = page.threads.map((thread) => ({ source: "synced", id: thread.threadId, updatedAt: thread.updatedAt, thread, origin: { kind: "unknown" } }));
+        cursor = page.nextCursor || undefined;
+      }
+    }
+    return [...found.values()].sort(compareSessions);
+  };
+
   return {
+    ahead,
     next(options: { limit?: number; signal?: AbortSignal } = {}): Promise<UnifiedHistoryPage> {
       if (!pending) {
         const tracked = read(options).finally(() => { if (pending === tracked) pending = undefined; });

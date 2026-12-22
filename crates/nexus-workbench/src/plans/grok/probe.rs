@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use super::{from_acp, profile, read_verified_log};
 use crate::driver::{Out, Protocol};
 use crate::event::SessionAgent;
 use crate::harness::PlanProbe;
-use crate::plans::{NoReading, PlanUsage};
+use crate::plans::{NoReading, PlanUsage, TierUpdate};
 use crate::process::{self, Spawn};
 
 pub(crate) const METHOD: &str = "_x.ai/billing";
@@ -130,7 +130,7 @@ impl Session {
         out
     }
 
-    pub(crate) fn answered(&self, host: &Arc<dyn crate::Host>, reply: BillingReply) {
+    pub(crate) fn answered(&self, workbench: &crate::Workbench, reply: BillingReply) {
         match reply {
             BillingReply::Usage(plan) => {
                 crate::plan_tier::after_read(self.profile.as_deref(), &plan);
@@ -142,16 +142,16 @@ impl Session {
                     .last
                     .insert((self.profile.clone(), self.binary.clone()), plan.clone());
                 drop(cache);
-                emit(host.as_ref(), plan);
+                emit(workbench, plan);
             }
             BillingReply::Missing(version) => {
                 cache().mark_unsupported(&self.binary, version);
                 if let Some(path) = self.profile.clone() {
-                    let host = host.clone();
-                    tokio::spawn(async move {
+                    let workbench = workbench.clone();
+                    nexus_task::spawn(async move {
                         if let Some(mut plan) = fallback(path, Instant::now() + LOG_BUDGET).await {
                             explain_empty_reading(&mut plan, NoReading::Unsupported);
-                            emit(host.as_ref(), plan);
+                            emit(&workbench, plan);
                         }
                     });
                 }
@@ -160,14 +160,14 @@ impl Session {
     }
 }
 
-fn emit(host: &dyn crate::Host, plan: PlanUsage) {
-    host.emit(crate::Emit::Plan(crate::plan_book::PlanReport {
+fn emit(workbench: &crate::Workbench, plan: PlanUsage) {
+    workbench.report_plan(crate::plan_book::PlanReport {
         agent: SessionAgent::Grok,
         account: None,
         limits: plan.limits.clone(),
         at: crate::now_ms(),
         snapshot: Some(Box::new(plan)),
-    }));
+    });
 }
 
 impl Drop for Session {
@@ -247,7 +247,7 @@ async fn cached_log(path: &Path, end: Instant, read: fn(&Path) -> PlanUsage) -> 
             .unwrap_or_else(|| PlanUsage::signed_out(SessionAgent::Grok, None));
         log.insert(path.to_path_buf(), (now, previous));
         let profile = path.to_path_buf();
-        let plan = tokio::task::spawn_blocking(move || read(&profile)).await.ok()?;
+        let plan = nexus_task::spawn_blocking(move || read(&profile)).await.ok()?;
         log.insert(path.to_path_buf(), (now, plan.clone()));
         Some(plan)
     })
@@ -279,7 +279,7 @@ fn explain_empty_reading(plan: &mut PlanUsage, reason: NoReading) {
     }
 }
 
-pub(crate) async fn read_live(probe: PlanProbe) -> PlanUsage {
+pub(crate) async fn read_live(probe: PlanProbe, tier: TierUpdate) -> PlanUsage {
     let end = Instant::now() + DEADLINE;
     let checked_at = crate::now_ms();
     let path = profile(&probe.env);
@@ -316,7 +316,9 @@ pub(crate) async fn read_live(probe: PlanProbe) -> PlanUsage {
     let missing = matches!(&result, Some(ProbeReply::Billing(BillingReply::Missing(_))));
     let unsupported = match result {
         Some(ProbeReply::Billing(BillingReply::Usage(plan))) => {
-            crate::plan_tier::after_read(path.as_deref(), &plan);
+            if tier == TierUpdate::Remember {
+                crate::plan_tier::after_read(path.as_deref(), &plan);
+            }
             let mut cache = cache();
             if plan.signed_in {
                 cache.last_live_at = Some(Instant::now());
@@ -332,10 +334,16 @@ pub(crate) async fn read_live(probe: PlanProbe) -> PlanUsage {
         None if !attempt && !recent && !unsupported && last.is_some() => return prefer(last, None),
         Some(ProbeReply::Failed) | None => unsupported,
     };
-    let log = if let Some(path) = path.as_deref() {
-        cached_log(path, end, read_verified_log).await
-    } else {
-        None
+    let log = match (path.as_deref(), tier) {
+        (Some(path), TierUpdate::Remember) => cached_log(path, end, read_verified_log).await,
+        (Some(path), TierUpdate::Skip) => {
+            let path = path.to_path_buf();
+            tokio::time::timeout_at(end, nexus_task::spawn_blocking(move || read_verified_log(&path)))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+        (None, _) => None,
     };
     // Only an actual newer log entry replaces a live reading after a temporary failure.
     let last = (!unsupported)
@@ -358,7 +366,9 @@ pub(crate) async fn read_live(probe: PlanProbe) -> PlanUsage {
     } else if failed {
         explain_empty_reading(&mut plan, NoReading::Failed);
     }
-    crate::plan_tier::after_read(path.as_deref(), &plan);
+    if tier == TierUpdate::Remember {
+        crate::plan_tier::after_read(path.as_deref(), &plan);
+    }
     plan
 }
 
@@ -382,7 +392,7 @@ async fn probe_live(probe: PlanProbe, binary: &Binary) -> Option<ProbeReply> {
     let (program, cwd, env) = (spawn.program.clone(), spawn.cwd.clone(), spawn.env.clone());
     let checked = tokio::time::timeout_at(
         preflight,
-        tokio::task::spawn_blocking(move || {
+        nexus_task::spawn_blocking(move || {
             let limit = preflight.saturating_duration_since(Instant::now());
             if limit.is_zero() {
                 return None;

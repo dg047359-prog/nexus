@@ -53,14 +53,17 @@ fn chips_of(rows: &[Row], id: &'static str) -> Vec<String> {
 #[test]
 fn tells_the_root_to_send_a_message_and_a_session_below_it_to_write_to_the_root() {
     let paused = crew(|id, facts| facts.crew_paused = id != "alone");
-    assert_eq!(chips_of(&paused, "lead"), ["Paused · send a message to continue"]);
+    assert_eq!(
+        chips_of(&paused, "lead"),
+        ["Paused: no new results for a while · send a message to continue"]
+    );
     assert_eq!(
         chips_of(&paused, "a"),
-        ["Paused · write to the session you started, «lead title», to continue"]
+        ["Paused: no new results for a while · write to the session you started, «lead title», to continue"]
     );
     assert_eq!(
         chips_of(&paused, "b"),
-        ["Paused · write to the session you started, «lead title», to continue"]
+        ["Paused: no new results for a while · write to the session you started, «lead title», to continue"]
     );
     let spent = crew(|id, facts| {
         if id == "lead" || id == "b" {
@@ -239,6 +242,31 @@ fn archive_with_subsessions_takes_every_session_below() {
     assert!(archive_with_subsessions(false, 2));
     assert!(!archive_with_subsessions(false, 0), "no subsession left to archive");
     assert!(!archive_with_subsessions(true, 2), "archived already");
+}
+
+#[test]
+fn archive_page_counts_its_subsessions() {
+    assert_eq!(archive_tree_label(1), "With its 1 subsession");
+    assert_eq!(archive_tree_label(3), "With its 3 subsessions");
+    assert_eq!(archive_alone_hint(1), "1 subsession stays");
+    assert_eq!(archive_alone_hint(2), "2 subsessions stay");
+}
+
+#[test]
+fn archive_page_note_says_only_what_is_true() {
+    assert_eq!(archive_tree_note(0, false), None);
+    assert_eq!(
+        archive_tree_note(2, false).as_deref(),
+        Some("With subsessions stops the 2 still running first.")
+    );
+    assert_eq!(
+        archive_tree_note(0, true).as_deref(),
+        Some("Cloud sessions are deleted with their machines.")
+    );
+    assert_eq!(
+        archive_tree_note(1, true).as_deref(),
+        Some("With subsessions stops the 1 still running first. Cloud sessions are deleted with their machines.")
+    );
 }
 
 #[test]

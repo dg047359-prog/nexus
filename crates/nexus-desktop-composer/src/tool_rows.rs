@@ -55,11 +55,11 @@ pub fn tool_row(
 }
 
 /// A step's row, a tool call's or another (a watched command ending): its icon 14, its words, then `summary` in mono
-/// 13. Its fill fades in under the pointer; facts the caller adds sit at the right edge.
+/// 13. A row under a fold that already says the words passes none. Its fill fades in under the pointer; facts the caller adds sit at the right edge.
 pub fn step_row(
     id: (&'static str, usize),
     icon: impl IntoElement,
-    verb: AnyElement,
+    verb: impl Into<Option<AnyElement>>,
     summary: &str,
     palette: Palette,
 ) -> Stateful<Div> {
@@ -88,7 +88,7 @@ pub fn step_row(
                 .justify_center()
                 .child(icon),
         )
-        .child(div().flex_none().child(verb))
+        .children(verb.into().map(|verb| div().flex_none().child(verb)))
         .when(!summary.is_empty(), |row| {
             row.child(
                 div()
@@ -191,7 +191,7 @@ pub fn tool_verb(name: &str) -> SharedString {
         "ExitPlanMode" => "Plan".into(),
         name => match mcp_tool(name) {
             Some(mcp) => mcp.label().into(),
-            None => name.to_string().into(),
+            None => nexus_workbench::tool_rows::display_name(name).to_string().into(),
         },
     }
 }

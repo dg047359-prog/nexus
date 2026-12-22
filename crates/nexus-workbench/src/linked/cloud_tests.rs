@@ -20,6 +20,9 @@ struct FakeGateway {
     history: Mutex<std::collections::HashMap<String, Value>>,
     messages: Mutex<Vec<(String, String)>>,
     stops: Mutex<Vec<String>>,
+    archives: Mutex<Vec<String>>,
+    /// The worktrees with commits on no remote on each session's machine: its archive keeps it.
+    unpushed: Mutex<std::collections::HashMap<String, Vec<String>>>,
 }
 
 impl FakeGateway {
@@ -101,6 +104,18 @@ impl CloudSessions for Arc<FakeGateway> {
                 .get(&thread)
                 .cloned()
                 .unwrap_or_else(|| json!({"enabled": true, "events": []})))
+        })
+    }
+
+    fn archive(&self, id: String) -> BoxFuture<'static, Result<CloudArchive, CloudRefusal>> {
+        let this = self.clone();
+        Box::pin(async move {
+            if let Some(worktrees) = this.unpushed.lock().expect("unpushed").get(&id).cloned() {
+                return Ok(CloudArchive::Unpushed(worktrees));
+            }
+            this.archives.lock().expect("archives").push(id.clone());
+            this.stop(id).await?;
+            Ok(CloudArchive::Archived)
         })
     }
 }
@@ -238,7 +253,7 @@ async fn a_gateway_child_starts_as_a_cloud_session_under_its_parent() {
         serde_json::to_value(start).expect("body"),
         json!({"repo": "acme/site", "agent": "codex", "model": "gpt-5", "prompt": "Fix the login page.",
                "title": "Fix the login page.", "idempotencyKey": start.idempotency_key,
-               "startedBy": {"kind": "session", "id": "ns_now"}})
+               "startedBy": {"kind": "session", "id": "ns_now"}, "permissionMode": "acceptEdits"})
     );
     assert_eq!(started.id, "cs_1");
     assert_eq!((started.depth, started.agent), (1, SessionAgent::Codex));
@@ -309,6 +324,36 @@ async fn a_cloud_child_needs_cloud_sessions_and_a_parent_gateway_knows() {
 }
 
 #[tokio::test]
+async fn a_cloud_child_asks_for_its_mode_and_never_above_its_parents() {
+    let s = setup("mode", true, &["ns_1"], "acceptEdits");
+    for (asked, sent) in [
+        (None, "acceptEdits"),
+        (Some(PermissionMode::Default), "default"),
+        (Some(PermissionMode::Auto), "acceptEdits"),
+        (Some(PermissionMode::BypassPermissions), "acceptEdits"),
+    ] {
+        let key = format!("mode-{sent}-{}", asked.map_or("none", PermissionMode::as_str));
+        let start = StartChild {
+            permission_mode: asked,
+            ..child("Build it.", Some(&key))
+        };
+        gateway_start(&s, start).await.expect("started");
+        let body =
+            serde_json::to_value(s.gateway.starts.lock().expect("starts").last().expect("a start")).expect("body");
+        assert_eq!(body["permissionMode"], sent, "asked {asked:?}");
+    }
+}
+
+#[test]
+fn a_child_mode_is_the_lower_of_what_it_asks_and_the_ceiling() {
+    use PermissionMode::*;
+    assert_eq!(child_mode(None, Auto), Auto);
+    assert_eq!(child_mode(Some(Plan), Auto), Plan);
+    assert_eq!(child_mode(Some(BypassPermissions), Default), Default);
+    assert_eq!(child_mode(Some(Auto), BypassPermissions), Auto);
+}
+
+#[tokio::test]
 async fn a_cloud_child_keeps_the_parents_checks() {
     let s = setup("plan", true, &["ns_1"], "plan");
     let refused = gateway_start(&s, child("Build it.", None)).await.expect_err("plan");
@@ -329,6 +374,29 @@ async fn a_cloud_child_keeps_the_parents_checks() {
     assert!(s.gateway.starts.lock().expect("starts").is_empty());
 }
 
+/// Gateway takes a prompt of 100,000 characters, so a long one reaches it whole; only a longer one is refused here.
+#[tokio::test]
+async fn a_cloud_childs_prompt_is_as_long_as_gateway_takes() {
+    let s = setup("long", true, &["ns_1"], "acceptEdits");
+    gateway_start(&s, child(&"x".repeat(100_000), None))
+        .await
+        .expect("started");
+    let sent = s
+        .gateway
+        .starts
+        .lock()
+        .expect("starts")
+        .last()
+        .expect("a start")
+        .prompt
+        .len();
+    assert_eq!(sent, 100_000);
+    let refused = gateway_start(&s, child(&"x".repeat(100_001), None))
+        .await
+        .expect_err("too long");
+    assert_eq!(refused.code, OrchCode::BadInput);
+}
+
 /// A Gateway session id: `cs_` and 40 hex digits.
 const ID: &str = "cs_abcabcabcabcabcabcabcabcabcabcabcabcabca";
 
@@ -336,7 +404,7 @@ const ID: &str = "cs_abcabcabcabcabcabcabcabcabcabcabcabcabca";
 async fn gateway_sessions_post_the_start_and_read_a_refusal() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
-    let (url, server) = crate::agent_launch::tests::fake_gateway(move |path, body| {
+    let (url, server) = crate::agent_launch::test_gateway::fake_gateway(move |path, body| {
         log.lock().expect("log").push((path.to_string(), body.to_string()));
         match path {
             "/v1/sessions" if body.contains("\"full\"") => (
@@ -364,6 +432,7 @@ async fn gateway_sessions_post_the_start_and_read_a_refusal() {
         title: "T".into(),
         idempotency_key: "k1".into(),
         started_by: StartedBy::session("ns_1"),
+        permission_mode: PermissionMode::AcceptEdits,
     };
     let session = sessions.start(start.clone()).await.expect("started");
     assert_eq!((session.id.as_str(), session.state), (ID, CloudState::Starting));
@@ -424,7 +493,7 @@ fn tool_text(answer: &Value) -> Value {
 }
 
 async fn tool(s: &Setup, name: &str, args: Value) -> Value {
-    match crate::orchestra::tools::call(&s.workbench, "t_parent", name, Some(&args)).await {
+    match crate::orchestra::tools::call(&s.workbench, "t_parent", name, Some(&args), None).await {
         Some(crate::orchestra::tools::Call::Now(answer)) => answer,
         _ => panic!("{name} did not answer now"),
     }
@@ -584,6 +653,73 @@ async fn a_cloud_wait_names_only_its_own_children() {
         .await
         .expect_err("not yours");
     assert_eq!(refused.code, OrchCode::NotYourSession);
+}
+
+#[tokio::test]
+async fn archive_session_archives_a_cloud_child_and_keeps_one_with_unpushed_work() {
+    let s = setup("archive", true, &["ns_1"], "acceptEdits");
+    running_child(&s).await;
+
+    // Its machine holds commits on no remote: nothing changes, and the refusal names them.
+    s.gateway
+        .unpushed
+        .lock()
+        .expect("unpushed")
+        .insert("cs_1".into(), vec!["~/nexus".into()]);
+    let kept = tool(&s, "archive_session", json!({"session_id": "cs_1"})).await;
+    assert_eq!(kept["isError"], true, "{kept}");
+    assert!(
+        tool_text(&kept)["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("~/nexus")),
+        "{kept}"
+    );
+    assert!(s.gateway.archives.lock().expect("archives").is_empty());
+
+    // Pushed: Gateway archives it, and the parent's own session stays.
+    s.gateway.unpushed.lock().expect("unpushed").clear();
+    let archived = tool(&s, "archive_session", json!({"session_id": "cs_1"})).await;
+    assert_eq!(
+        tool_text(&archived),
+        json!({"session_id": "cs_1", "status": "archived", "was_running": true})
+    );
+    assert_eq!(s.gateway.archives.lock().expect("archives").clone(), ["cs_1"]);
+    assert!(!s.workbench.record("t_parent").expect("parent").summary.archived);
+
+    // Another session's cloud child is still not this one's to archive.
+    let refused = s
+        .workbench
+        .archive_cloud_child("t_parent", "cs_other")
+        .await
+        .expect_err("not yours");
+    assert_eq!(refused.code, OrchCode::NotYourSession);
+}
+
+#[tokio::test]
+async fn a_host_that_runs_no_machines_refuses_to_archive_a_cloud_child() {
+    struct NoArchive(Arc<FakeGateway>);
+    impl CloudSessions for NoArchive {
+        fn start(&self, start: CloudStart) -> BoxFuture<'static, Result<CloudSession, CloudRefusal>> {
+            self.0.start(start)
+        }
+        fn read(&self, id: String) -> BoxFuture<'static, Result<CloudSession, CloudRefusal>> {
+            self.0.read(id)
+        }
+        fn message(&self, id: String, text: String) -> BoxFuture<'static, Result<CloudSession, CloudRefusal>> {
+            self.0.message(id, text)
+        }
+        fn stop(&self, id: String) -> BoxFuture<'static, Result<CloudSession, CloudRefusal>> {
+            self.0.stop(id)
+        }
+        fn history(&self, machine: String, thread: String) -> BoxFuture<'static, Result<Value, CloudRefusal>> {
+            self.0.history(machine, thread)
+        }
+    }
+    let refused = NoArchive(Arc::default())
+        .archive("cs_1".into())
+        .await
+        .expect_err("no machines here");
+    assert_eq!(refused.message, NO_ARCHIVE);
 }
 
 fn placed(location: placement::Location, device: Option<&str>) -> placement::Placement {

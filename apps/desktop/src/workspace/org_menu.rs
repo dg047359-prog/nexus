@@ -18,13 +18,6 @@ use crate::gateway::Verb;
 use crate::pages::fetch;
 use crate::palette::Palette;
 
-/// The switcher's shortcut as this platform writes it (`main.rs` binds it to `SwitchAccount`).
-const SWITCH_HINT: &str = if cfg!(target_os = "macos") {
-    "⌃ ⌘ O"
-} else {
-    "Ctrl Alt O"
-};
-
 /// The managed policy pins this computer to its organization: nobody in the app can change it, so the transcript shows
 /// it quiet, with a lock (`transcript.rs`).
 pub(super) const ONE_ORG: &str = "Your organization manages this computer: it stays in one organization.";
@@ -198,7 +191,7 @@ impl Workspace {
         // The Assistant view open now opens on the new account, and ⌘[ comes back (A24·g).
         self.before_switch(cx);
         // The other organization's sessions and account come with `SignedIn`; until then, nothing of this one shows.
-        // The account lands the window on its last place there, else New session (`last_place::landing`).
+        // The account lands the window on New session there (`last_place::lands`).
         self.new_chat(window, cx);
         // Nor its projects, payer, chats or lists (`org_scope.rs`): New session picks from them before the new store's
         // read lands.
@@ -226,6 +219,8 @@ impl Workspace {
         }
         let menu = self.overlay.org_menu()?;
         let mut body = menu_box("org-menu", 248., palette)
+            .role(gpui_kit::accesskit::Role::Menu)
+            .aria_label("Your accounts")
             .text_size(px(13.))
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                 this.overlay.close_org_menu();
@@ -274,17 +269,6 @@ impl Workspace {
                 body.child(column)
             }
         };
-        // The switcher's key (A24·f), on the last line.
-        body = body.child(menu_hairline(palette)).child(
-            h_flex()
-                .h(px(32.))
-                .px(px(8.))
-                .gap(px(8.))
-                .text_size(px(12.))
-                .text_color(palette.muted)
-                .child(div().flex_1().child("Switch account"))
-                .child(super::search::keycaps(SWITCH_HINT, false, palette)),
-        );
         // New organization and Join an organization (`.org-menu-foot`); not where the policy pins one organization.
         if switching {
             body = body
@@ -348,6 +332,9 @@ impl Workspace {
         let picked = org.clone();
         h_flex()
             .id(("org-row", index))
+            .role(gpui_kit::accesskit::Role::Button)
+            .aria_label(format!("{label}, {}", org.meta()))
+            .aria_selected(org.current)
             .min_h(px(40.))
             .py(px(4.))
             .px(px(8.))
@@ -394,6 +381,8 @@ impl Workspace {
     ) -> impl IntoElement {
         h_flex()
             .id(id)
+            .role(gpui_kit::accesskit::Role::Button)
+            .aria_label(label)
             .h(px(30.))
             .px(px(8.))
             .gap(px(8.))

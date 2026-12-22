@@ -39,8 +39,8 @@ async fn opencode_reads_the_cloud_copy_with_read_only_guidance() {
     let prompt = startup(&s, SessionAgent::Opencode);
     assert_present(&prompt, "");
     assert!(prompt.contains("This cloud session has a read-only copy"), "{prompt}");
-    assert!(prompt.contains("Cloud sessions can't save notes yet"), "{prompt}");
-    assert!(!prompt.contains("before confirming that it was saved"), "{prompt}");
+    assert!(prompt.contains("through their Nexus app"), "{prompt}");
+    assert!(prompt.contains("at the next connect"), "{prompt}");
     cleanup(s).await;
 }
 
@@ -232,6 +232,7 @@ fn setup(name: &str) -> Setup {
         }
     });
     *s.host.session_mcp.lock().expect("fake server setup") = builtin();
+    *s.host.antigravity_program.lock().expect("fixture program") = Some(crate::support::fake_acp_install(&s.root));
     s.host
         .extra
         .lock()

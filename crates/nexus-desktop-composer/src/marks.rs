@@ -51,6 +51,22 @@ pub fn maker_initial(maker: &str) -> String {
 
 /// The model in a session's toolbar, with its mark and name.
 pub fn chip(id: &'static str, maker: Option<&str>, label: SharedString, open: bool, palette: Palette) -> Stateful<Div> {
+    chip_with_mark(
+        id,
+        maker.map(|maker| maker_mark(maker, 14., palette)),
+        label,
+        open,
+        palette,
+    )
+}
+
+fn chip_with_mark(
+    id: &'static str,
+    mark: Option<AnyElement>,
+    label: SharedString,
+    open: bool,
+    palette: Palette,
+) -> Stateful<Div> {
     h_flex()
         .id(id)
         .role(Role::Button)
@@ -58,14 +74,71 @@ pub fn chip(id: &'static str, maker: Option<&str>, label: SharedString, open: bo
         .h(px(26.))
         .px(px(3.))
         .gap(px(5.))
-        .when_some(maker, |chip, maker| chip.child(maker_mark(maker, 14., palette)))
+        .children(mark)
         .rounded(px(6.))
         .text_size(px(13.))
         .text_color(palette.foreground)
         .cursor_pointer()
         .hover(|style| style.bg(palette.hover))
         .when(open, |chip| chip.bg(palette.hover))
-        .child(div().min_w_0().max_w(px(160.)).truncate().child(label))
+        // Cut at 160px; the full name shows in a tooltip only then.
+        .child(
+            div()
+                .min_w_0()
+                .max_w(px(160.))
+                .truncate()
+                .child(nexus_desktop_ui::tooltip::truncated("chip-label", label)),
+        )
+}
+
+/// What a session's model chip shows: "[mark] Opus 5.5 High", the model bright and the effort quieter.
+pub struct ModelChipLook {
+    /// The maker's mark key (the agent's, for a coding agent).
+    pub maker: &'static str,
+    pub model: SharedString,
+    /// The effort's words, when the model takes one ("High · Fast").
+    pub effort: Option<SharedString>,
+    /// A mode other than the agent's default: its icon, and whether it runs free of asks.
+    pub shield: Option<(gpui_kit::assets::IconName, bool)>,
+    /// A pick waits for the next turn or run: the chip fades.
+    pub waiting: bool,
+    pub open: bool,
+}
+
+/// The model chip of a session's strip, and of a bot's. Its caller adds the hover and what a click opens. The effort's
+/// debug selector is `{id}-effort`.
+pub fn model_chip(id: &'static str, look: ModelChipLook, palette: Palette) -> Stateful<Div> {
+    let mark = maker_mark(look.maker, 14., palette);
+    model_chip_with_mark(id, look, mark, palette)
+}
+
+pub fn model_chip_with_mark(
+    id: &'static str,
+    look: ModelChipLook,
+    mark: AnyElement,
+    palette: Palette,
+) -> Stateful<Div> {
+    chip_with_mark(id, Some(mark), look.model, look.open, palette)
+        .min_w_0()
+        .flex_shrink(1.)
+        .when_some(look.effort, |chip, effort| {
+            chip.child(
+                div()
+                    .flex_none()
+                    .debug_selector(move || format!("{id}-effort"))
+                    .text_color(palette.muted)
+                    .child(effort),
+            )
+        })
+        .when_some(look.shield, |chip, (icon, risky)| {
+            chip.child(
+                gpui_kit::component::Icon::new(icon)
+                    .size(px(13.))
+                    .flex_none()
+                    .text_color(if risky { palette.destructive } else { palette.muted }),
+            )
+        })
+        .when(look.waiting, |chip| chip.opacity(0.6))
 }
 
 pub fn menu_row_with_mark(

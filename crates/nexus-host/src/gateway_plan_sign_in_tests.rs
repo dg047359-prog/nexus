@@ -12,9 +12,9 @@ async fn gateway() -> String {
     nexus_client::install_tls();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("address"));
-    tokio::spawn(async move {
+    nexus_task::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
+            nexus_task::spawn(async move {
                 let mut request = vec![0u8; 64 * 1024];
                 let read = stream.read(&mut request).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&request[..read]).into_owned();
@@ -97,7 +97,7 @@ fn request(gateway: &str, dir: &Path, via: Via) -> LaunchRequest {
 #[tokio::test]
 async fn a_plan_launch_before_agent_env_waits_and_starts_signed_in() {
     let (dir, host, gateway) = machine(Duration::from_secs(20)).await;
-    let launch = tokio::spawn(host.launch(request(&gateway, dir.path(), Via::Subscription)));
+    let launch = nexus_task::spawn(host.launch(request(&gateway, dir.path(), Via::Subscription)));
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!launch.is_finished(), "the launch did not wait for the sign-in");
     nexus_client::config::write_private(
@@ -146,4 +146,78 @@ async fn a_launch_that_needs_no_token_does_not_wait() {
         .await
         .expect("the machine's own sign-in waited")
         .expect("launched");
+}
+
+/// Codex on the ChatGPT plan: the launch waits while the person enters the device code, then starts once Codex wrote
+/// its own `auth.json` on the machine. Nothing of it comes from `agent.env`.
+#[tokio::test]
+async fn a_codex_plan_launch_waits_for_the_machines_own_sign_in() {
+    let (dir, mut host, gateway) = machine(Duration::from_secs(60)).await;
+    Arc::get_mut(&mut host).expect("one host").device_sign_in_wait = Duration::from_secs(20);
+    let codex = LaunchRequest {
+        agent: SessionAgent::Codex,
+        ..request(&gateway, dir.path(), Via::Subscription)
+    };
+    let launch = nexus_task::spawn(host.launch(codex));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!launch.is_finished(), "the launch did not wait for Codex's sign-in");
+    let folder = dir.path().join("home/.codex");
+    std::fs::create_dir_all(&folder).expect("Codex's folder");
+    std::fs::write(folder.join("auth.json"), r#"{"tokens":{}}"#).expect("the machine's own sign-in");
+    let launch = launch.await.expect("launch task").expect("launched");
+    assert!(!launch.spawn.env.contains_key(TOKEN));
+}
+
+/// Nobody enters the code: the launch is refused after the wait with what to do, never started signed out.
+#[tokio::test]
+async fn a_codex_plan_launch_with_no_sign_in_is_refused_after_the_wait() {
+    let (dir, mut host, gateway) = machine(Duration::from_secs(60)).await;
+    Arc::get_mut(&mut host).expect("one host").device_sign_in_wait = Duration::from_millis(300);
+    let codex = LaunchRequest {
+        agent: SessionAgent::Codex,
+        ..request(&gateway, dir.path(), Via::Subscription)
+    };
+    let Err(refused) = host.launch(codex).await else {
+        panic!("started signed out");
+    };
+    assert!(
+        refused.contains("not signed in on this cloud machine") && refused.contains("new code"),
+        "{refused}"
+    );
+}
+
+/// A session on a token account starts with that account's token, not the default one, and keeps `~/.claude`.
+#[tokio::test]
+async fn a_token_account_swaps_the_token_and_keeps_the_config_folder() {
+    let (dir, host, gateway) = machine(Duration::from_secs(60)).await;
+    nexus_client::config::write_private(
+        &dir.path().join("agent.env"),
+        format!("{TOKEN}=fixture-own\n").as_bytes(),
+    )
+    .expect("agent.env");
+    let picked = nexus_workbench::provision::PlanAccount {
+        agent: SessionAgent::Claude,
+        id: "c_7".into(),
+        token: Some("fixture-picked".into()),
+    };
+    crate::plan_accounts::apply(dir.path(), &[picked]);
+    let account = dir.path().join("accounts/claude/c_7");
+    let request = || LaunchRequest {
+        account_dir: Some(account.clone()),
+        ..request(&gateway, dir.path(), Via::Subscription)
+    };
+    let launch = host.launch(request()).await.expect("launched");
+    assert_eq!(launch.spawn.env.get(TOKEN).map(String::as_str), Some("fixture-picked"));
+    let config = launch.spawn.env.get("CLAUDE_CONFIG_DIR");
+    assert!(config.is_none_or(|dir| !dir.contains("c_7")), "{config:?}");
+    assert!(launch.spawn.args.iter().all(|arg| !arg.contains("fixture-picked")));
+
+    // A file others can read is no sign-in: the launch is refused, not moved to the default account.
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(account.join("agent.env"), std::fs::Permissions::from_mode(0o644)).expect("mode");
+    assert!(
+        host.launch(request())
+            .await
+            .is_err_and(|error| error.contains("plan sign-in"))
+    );
 }

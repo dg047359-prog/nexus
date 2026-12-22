@@ -4,7 +4,6 @@
 use std::ops::Range;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -22,7 +21,7 @@ impl<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> Click for F {}
 
 /// A sub-agent's row (`tool-view.tsx`'s `AgentRow`): how it stands, what it does, its type or what it does now,
 /// and its steps. `mark` is its state's shape. `inspect` is Open's click. `toggle` opens it to what it did, or folds
-/// it to this one line.
+/// it to this one line. It has no tooltip: a prompt covers the screen, and Open shows it.
 pub fn agent_row(
     row: &AgentRow,
     open: bool,
@@ -31,13 +30,6 @@ pub fn agent_row(
     inspect: impl Click,
     toggle: impl Click,
 ) -> Stateful<Div> {
-    let tip: SharedString = [Some(row.title.as_str()), row.role.as_deref(), row.prompt.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into();
     let title = row
         .title
         .lines()
@@ -47,6 +39,7 @@ pub fn agent_row(
         .to_string();
     let row_id: SharedString = format!("agent-{}", row.call_id).into();
     let inspect_id: SharedString = format!("inspect-agent-{}", row.call_id).into();
+    let title_id: SharedString = format!("agent-title-{}", row.call_id).into();
     let word = |color: Hsla, text: SharedString| div().flex_none().whitespace_nowrap().text_color(color).child(text);
     h_flex()
         .id(row_id)
@@ -72,7 +65,7 @@ pub fn agent_row(
                 .min_w(px(0.))
                 .truncate()
                 .text_color(palette.foreground)
-                .child(title),
+                .child(nexus_desktop_ui::tooltip::truncated(title_id, title)),
         )
         .when(row.status == AgentStatus::Needs, |line| {
             line.child(word(palette.foreground, row.state_word().into()))
@@ -107,7 +100,6 @@ pub fn agent_row(
                 .on_click(inspect),
         )
         .child(disclosure("disclosure", open, palette.faint))
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(toggle)
 }
 
@@ -120,6 +112,9 @@ pub struct FailedTool<'a> {
     pub error: &'a str,
     pub open: bool,
     pub marks: Vec<(Range<usize>, HighlightStyle)>,
+    /// A refused cloud start: "Couldn't start" in the failed tone in place of "Failed" (board W2 of the cloud
+    /// subsessions design page).
+    pub couldnt_start: bool,
 }
 
 /// A tool call that failed: a red ✕ in place of its icon, its words as any call's, and "Failed" after them in the
@@ -134,7 +129,13 @@ pub fn failed_tool(tool: FailedTool<'_>, palette: Palette, toggle: impl Click, f
         error,
         open,
         marks,
+        couldnt_start,
     } = tool;
+    let (word, tone) = if couldnt_start {
+        (crate::subsession_card::rules::COULDNT_START, palette.destructive)
+    } else {
+        ("Failed", palette.muted)
+    };
     let row = tool_row(
         ("tool", ix),
         glyph(Lucide::CircleX, palette.status_failed),
@@ -143,13 +144,7 @@ pub fn failed_tool(tool: FailedTool<'_>, palette: Palette, toggle: impl Click, f
         false,
         palette,
     )
-    .child(
-        div()
-            .flex_none()
-            .text_size(px(13.))
-            .text_color(palette.muted)
-            .child("Failed"),
-    );
+    .child(div().flex_none().text_size(px(13.)).text_color(tone).child(word));
     let area = SharedString::from(format!("tool-error-{call_id}"));
     // With no error text there is nothing to open: no chevron, no pointer.
     let row = if error.is_empty() {
@@ -181,7 +176,7 @@ pub fn failed_tool(tool: FailedTool<'_>, palette: Palette, toggle: impl Click, f
                     })
                     .child(
                         action_button(("copy-error", ix), None, "Copy error", false, palette)
-                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                            .on_click(move |_, _, cx| nexus_desktop_ui::clipboard::write(copy.clone(), cx)),
                     ),
             )
             .into_any_element()
@@ -194,11 +189,48 @@ pub fn failed_tool(tool: FailedTool<'_>, palette: Palette, toggle: impl Click, f
         .into_any_element()
 }
 
-/// A session that could not start: why, with Copy, then Try again (`retry`) and Edit (`edit`).
-pub fn start_failed(error: SharedString, palette: Palette, retry: impl Click, edit: impl Click) -> Div {
+/// What a failed start says when its error is not a sentence Nexus wrote. The raw words wait under Details.
+pub const START_FAILED: &str = "This session didn't start. Try again, or copy the details for support.";
+
+/// The line a failed start shows, and the raw words its Details hold: a sentence Nexus wrote shows as it is.
+pub fn start_failure_words(error: &str) -> (&str, Option<&str>) {
+    if written(error) {
+        (error, None)
+    } else {
+        (START_FAILED, Some(error))
+    }
+}
+
+// ponytail: "a sentence Nexus wrote" is one line that starts with a capital and ends with a full stop, with no `:`,
+// backtick or brace. A start error typed as written or raw is the upgrade if this misreads one.
+fn written(error: &str) -> bool {
+    error.chars().next().is_some_and(char::is_uppercase)
+        && error.ends_with('.')
+        && !error.contains(['\n', ':', '`', '{', '}'])
+}
+
+/// A session that could not start: why in one sentence, with Copy, the raw words under Details when the sentence is
+/// not the error itself (`details` open, `toggle` folds them), then Try again (`retry`) and Edit (`edit`).
+pub fn start_failed(
+    error: SharedString,
+    details: bool,
+    palette: Palette,
+    retry: impl Click,
+    edit: impl Click,
+    toggle: impl Click,
+) -> Div {
+    let (line, raw) = start_failure_words(&error);
+    let (line, raw) = (SharedString::from(line.to_string()), raw.map(str::to_string));
+    // Copy takes the sentence and the raw words, as a tool error's Copy takes its detail.
+    let copy: SharedString = match &raw {
+        Some(raw) => format!("{line}\n\n{raw}").into(),
+        None => line.clone(),
+    };
     let action = |id: &'static str, label: &'static str| {
         div()
             .id(id)
+            // As the cloud row's buttons are (`cloud_view.rs`), so a test finds Try again and Edit.
+            .debug_selector(move || id.into())
             .px(px(10.))
             .py(px(4.))
             .rounded(px(6.))
@@ -223,13 +255,67 @@ pub fn start_failed(error: SharedString, palette: Palette, retry: impl Click, ed
                 .text_sm()
                 .text_color(palette.destructive)
                 .child(glyph(Lucide::CircleAlert, palette.destructive))
-                .child(div().flex_1().min_w(px(0.)).child(error.clone()))
-                .child(nexus_desktop_ui::code_block::copy_button(error, palette)),
+                .child(
+                    div()
+                        .debug_selector(|| "start-failed-text".into())
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(line),
+                )
+                .child(nexus_desktop_ui::code_block::copy_button(copy, palette)),
         )
+        .when_some(raw, |column, raw| {
+            column
+                .child(
+                    h_flex()
+                        .id("start-details")
+                        .debug_selector(|| "start-details".into())
+                        .gap(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .text_color(palette.muted)
+                        .child(disclosure("start-details-chevron", details, palette.muted))
+                        .child("Details")
+                        .on_click(toggle),
+                )
+                .when(details, |column| {
+                    column.child(
+                        output_box(palette)
+                            .debug_selector(|| "start-failed-detail".into())
+                            .child(raw),
+                    )
+                })
+        })
         .child(
             h_flex()
                 .gap(px(8.))
                 .child(action("start-retry", "Try again").on_click(retry))
                 .child(action("start-edit", "Edit").on_click(edit)),
         )
+}
+
+#[cfg(test)]
+mod start_failure_tests {
+    use super::{START_FAILED, start_failure_words};
+
+    #[test]
+    fn a_sentence_nexus_wrote_shows_as_it_is_and_anything_else_goes_under_details() {
+        for written in [
+            "The account changed before the session could start.",
+            "Choose a project on this computer to use a local provider.",
+            "Antigravity could not start (exit 1).",
+        ] {
+            assert_eq!(start_failure_words(written), (written, None), "{written}");
+        }
+        for raw in [
+            "error decoding response body: missing field `id` at line 1 column 2",
+            "No such file or directory (os error 2)",
+            "The session ended before it started: connection reset",
+            "{\"code\":-32603,\"message\":\"Internal error\"}",
+            "spawn failed.\nexit status 127.",
+            "",
+        ] {
+            assert_eq!(start_failure_words(raw), (START_FAILED, Some(raw)), "{raw:?}");
+        }
+    }
 }

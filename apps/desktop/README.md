@@ -14,6 +14,11 @@ The shared crates are in `crates/`, members of this Cargo workspace: `nexus-work
   here signs out both.
 - Lists your recent chat sessions, grouped by day (Today, Yesterday, Previous 7 days and so on), and opens one.
   Search filters them by title.
+- Shows [Board](docs/development.md#test-nexus-board) automatically when you sign in to the pilot organization on beta.
+  Use the folder button beside **Channels** to group channels on this computer.
+  Drag a channel onto a group or right-click it to move it.
+  Drag the divider to resize a thread. In workspaces with thread sessions enabled, send a request with
+  `@nexus` to start a session or continue one you started. The **Nexus** pane lets you draft a message privately.
 - Searches projects from the magnifier in the Projects row. The input replaces the label beside its button.
   It matches project names, branches, and session titles. Chats stay unchanged; Escape clears, then closes search.
 - Sends a message and streams the answer as Markdown, with code highlighting.
@@ -36,10 +41,17 @@ The shared crates are in `crates/`, members of this Cargo workspace: `nexus-work
   chat to the app window. `NEXUS_DESKTOP_SHOW_PANEL=1` opens it at launch. It opens at login if
   you turn that on in Settings › App. An older Nexus install (0.10.x and before) shares the shortcut and the login
   item. On Linux the shortcut goes through X11 (XWayland on Wayland).
+- Lets you grant or revoke folder trust after adding a project.
+  For shared projects, choose **Folder trust…** from the project's menu to open **This computer**.
+  If no folder is linked, choose **Use existing folder…**, then change **Trust this folder**.
+  Choosing a folder does not grant trust. If the trust check fails, use **Retry trust check**.
 - Runs Code sessions on this computer (Claude Code or Codex): starts one in a project, sends to it, stops it, and
   answers its questions to use a tool. One app owns the sessions at a time. While another app holds them (an older
   Nexus install still running), this build only reads them and says so. Take over, then quit the other app: this
   build runs them once it closes.
+- Lets local Code sessions and their subsessions propose a personal MCP server from a message typed in Desktop.
+  Review the proposal in the session that made it. **Save disabled** stores the server.
+  Enter any credentials and enable the server in **Settings**.
 - Switch between Claude Code and Codex from a Code session's model picker.
   Confirm which provider receives the original request and recent messages, and who pays for the new agent.
   The old agent and its sub-agents stop. The next message continues in the same thread and worktree.
@@ -80,8 +92,9 @@ The shared crates are in `crates/`, members of this Cargo workspace: `nexus-work
 Code sessions start with the Workbench closed. Each session keeps its visibility choice while Nexus stays open.
 Follow agent selects the exact resource while that session's Workbench is open.
 Choose Manual, switch tools, interact with content, or hide the pane to keep your place.
-View latest opens one item in Manual. Follow agent resumes the latest ready item.
-A hidden pane stays hidden and shows background activity. Resizing preserves the mode.
+Follow agent resumes the latest ready item.
+A hidden pane stays hidden. When you open it, a dot marks each tab with activity you have not seen.
+Resizing preserves the mode.
 Following changes navigation only. Permission requests stay in the conversation, and Manual does not stop execution.
 
 Workbench Terminal opens the computer's shell in the current folder.
@@ -118,14 +131,19 @@ An explicit navigation choice cancels an automatic return route while the pages 
 Signing out, changing identity or credentials, or quitting releases these owners. Full Workbench detachment,
 Home/cloud browsers, Servo, sign-in popups and process restart remain outside this slice. Native CEF acceptance is pending.
 
-Local Code Files can also move into a separate window and return.
+Code Files can also move into a separate window and return, and so can Commands.
+Both work for a session on this computer, on a server or on a cloud machine.
+A machine session's window closes when the sign-in changes, or when the session or its machine is removed.
+While the machine sleeps or its connection is down, the window says so and stays open.
+It reads again when the machine answers. Opening or showing the window does not wake the machine.
+Saving a file or typing in a command does, as in the main window. Unsaved edits move with the window.
 Transfers preserve filters, expanded folders, Show all, file/line selection, preview mode, image zoom and PDF page.
 Fresh views reread the original session folder. Open in editor keeps that folder/path/line and uses the current saved editor.
 Agent completion refreshes detached file lists, including after the source window closes.
 Files and Browser return independently, including when their shared destination waits for Account or local store readiness.
 Identity or source changes retire pending reads and controls. Quit releases both tools without reopening source windows.
 HTML/video previews rebuild; playback position and embedded navigation continuity remain separate gaps.
-Home/cloud/remote/new-session Files, Commands, whole Workbench and process restart remain excluded. Native and media acceptance remain pending.
+Home and new-session Files, whole Workbench and process restart remain excluded. Native and media acceptance remain pending.
 
 Local Code browser tools and approvals stay with the authenticated local store and session that issued the call.
 Another store cannot take over a browser or answer its request, even when session IDs match.

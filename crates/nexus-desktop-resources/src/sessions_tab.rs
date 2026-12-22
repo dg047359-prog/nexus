@@ -1,10 +1,16 @@
 //! The Sessions tab (boards S1 and S2): the figures, the filter, find and sort, and every session that holds something
 //! on this computer, with Stop and the ⋯ menu. The rules live in [`crate::session_list`].
 
+mod derived;
+mod pulse;
+
 use std::collections::HashMap;
+use std::rc::Rc;
+
+pub use derived::Derived;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -15,7 +21,7 @@ use gpui_kit::{AnimationExt as _, ElementId};
 use nexus_desktop_ui::buttons::glyph;
 use nexus_desktop_ui::format::{ago_compact, disk_size};
 use nexus_desktop_ui::menu::{MenuTrigger as _, menu_box, menu_divider, menu_item_hover, menu_row};
-use nexus_desktop_ui::motion;
+use nexus_desktop_ui::motion::{self, TweenExt as _};
 use nexus_desktop_ui::palette::Palette;
 use nexus_desktop_ui::tokens::radius;
 
@@ -27,7 +33,8 @@ use crate::session_list::{
     self, Figures, Filter, Inputs, Line, Measuring, Reading, Sort, State, memory_words as memory, percent,
 };
 use crate::status::{LoadStatus, StatusAction, TabCount, placeholder};
-use crate::widgets::empty_state;
+use crate::stop_state::{self, Pill, Stopping};
+use crate::widgets::{self, empty_state};
 
 /// The footer under the list.
 pub const FOOTER: &str =
@@ -58,10 +65,14 @@ pub struct SessionsUi {
     pub menu: Option<String>,
     /// The rows picked for a bulk action (board S3).
     pub selection: Selection,
-    /// The shown rows' ids, in order, as last drawn: a Shift-click ranges over them.
+    /// The shown rows' ids, in order, as last computed: a Shift-click ranges over them.
     pub shown: Vec<String>,
     /// Rows that left the list, drawn where they were while they fade and fold (board X1).
-    pub leaving: Leaving<Line>,
+    pub leaving: Leaving<Rc<Line>>,
+    /// What `render` draws from, computed when an input changes.
+    pub derived: Derived,
+    /// Each session a Stop was pressed for, until its row has shown the result (`stop_state`).
+    pub stopping: HashMap<String, Stopping>,
     _find_changed: Option<Subscription>,
 }
 
@@ -124,6 +135,39 @@ impl ResourcesPage {
         })
     }
 
+    /// Stop a session from any of the page's Stop controls (the row's pill, its ⋯ menu, the bulk bar, the sheet). The
+    /// row answers at once with "Stopping…" (board T2); a stop already asked is not asked again.
+    pub(crate) fn stop_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.sessions_ui.stopping.get(id).copied();
+        if matches!(before, Some(Stopping::Asked(_))) {
+            return;
+        }
+        let Some(record) = stop_state::press(before, cx.background_executor().now()) else {
+            return;
+        };
+        self.sessions_ui.stopping.insert(id.to_string(), record);
+        self.host.stop(id, cx);
+        Self::wake_for_stop(record, cx);
+        cx.notify();
+    }
+
+    /// Draw again when a stop record changes on its own: the stuck mark, or the end of the check's hold.
+    pub(crate) fn wake_for_stop(record: Stopping, cx: &mut Context<Self>) {
+        let Some(at) = stop_state::wakes_at(record) else {
+            return;
+        };
+        let wait = at.saturating_duration_since(cx.background_executor().now());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                this.recompute_sessions(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// "Try again" in the Sessions tab's status: read the session list again. The sampler is not restarted yet.
     pub(crate) fn retry_sessions(&mut self, cx: &mut Context<Self>) {
         self.refresh_sessions(cx);
@@ -138,6 +182,7 @@ impl ResourcesPage {
         let changed = cx.subscribe(&find, |this, find, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.sessions_ui.find_text = find.read(cx).value().to_string();
+                this.recompute_sessions(cx);
                 cx.notify();
             }
         });
@@ -150,7 +195,14 @@ impl ResourcesPage {
         let measuring = self.measuring(cx);
         let sampling = self.sampling.read(cx);
         let latest = sampling.latest();
-        let usage = latest.map(|latest| latest.sessions.clone()).unwrap_or_default();
+        let mut usage = latest
+            .map(|latest| latest.sessions.as_ref().clone())
+            .unwrap_or_default();
+        // The rows and the computer's figure average the same samples, so they compare; memory is the latest.
+        let cpu = sampling.history().recent_cpu();
+        for (session, cpu) in cpu.iter().flat_map(|cpu| &cpu.sessions) {
+            usage.entry(session.clone()).or_default().cpu = *cpu;
+        }
         let disk = self.disk.read(cx);
         let worktrees: HashMap<String, Option<u64>> = disk
             .rows()
@@ -175,7 +227,8 @@ impl ResourcesPage {
             &self.sessions,
             &lines,
             u64::from(system.mem_total_mb),
-            sampling.history().cpu_last_minute(),
+            u64::from(system.mem_available_mb),
+            cpu.map(|cpu| cpu.computer),
             system.cpus,
         );
         (lines, figures)
@@ -208,7 +261,9 @@ impl ResourcesPage {
             .into_any_element();
         }
         self.ensure_find(window, cx);
-        let measuring = self.measuring(cx);
+        // Everything below reads `derived`: a working dot draws the page again on each of its frames.
+        let derived = &self.sessions_ui.derived;
+        let measuring = derived.measuring;
         let looks = Looks {
             measuring,
             read: self.sessions_read,
@@ -223,28 +278,9 @@ impl ResourcesPage {
                 .child(list)
                 .into_any_element();
         }
-        let (lines, figures) = self.session_lines(cx);
-        let counts = session_list::counts(&lines);
-        let ui = &self.sessions_ui;
-        let sort = session_list::sort_in_use(ui.sort, measuring);
-        let shown = session_list::shown(lines, ui.filter, &ui.find_text, sort);
-        self.sessions_ui.shown = shown.iter().map(|line| line.row.id.clone()).collect();
-        // Prune against the shown rows, not every listed one: a row the filter or find hides drops out of the pick,
-        // so the bar's count and its Stop and Archive cover only rows the person sees.
-        let ui = &mut self.sessions_ui;
-        let visible: Vec<&str> = ui.shown.iter().map(String::as_str).collect();
-        ui.selection.keep_only(&visible);
-        // A row that leaves while the view stays (it stopped holding anything, it was archived) fades and folds. A
-        // new filter, find or sort redraws the list at once, as does the switch to the picked sort once numbers exist.
-        let view = format!("{:?}|{:?}|{}", ui.filter, sort, ui.find_text);
-        let keyed = shown.iter().map(|line| (line.row.id.clone(), line.clone())).collect();
-        let now = cx.background_executor().now();
-        if ui.leaving.update(&view, keyed, now, !cx.reduce_motion()) {
-            page_motion::after_leave(cx);
-        }
-        let entries = self.sessions_ui.leaving.entries();
-        let cores = figures.cores.max(1);
-        let list = self.render_list(&entries, cores, sort, palette, cx).into_any_element();
+        let figures = derived.figures;
+        let counts = derived.counts;
+        let list = self.render_list(figures.cores.max(1), palette, cx).into_any_element();
         let toolbar = self
             .render_toolbar(Some(counts), measuring, palette, cx)
             .into_any_element();
@@ -274,65 +310,22 @@ impl ResourcesPage {
         let ui = &self.sessions_ui;
         let counts = counts.map(|counts| counts.map(Some)).unwrap_or([None; 4]);
         let segments = Filter::ALL.into_iter().zip(counts).map(|(filter, n)| {
-            let on = ui.filter == filter;
-            h_flex()
-                .id(SharedString::from(format!("resources-filter-{}", filter.label())))
-                .debug_selector(move || format!("resources-filter-{}", filter.label()))
-                .h(px(26.))
-                .px(px(12.))
-                .gap(px(6.))
-                .rounded_full()
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .text_color(if on { palette.foreground } else { palette.muted })
-                .when(on, |segment| {
-                    segment.bg(palette.selected).font_weight(FontWeight::MEDIUM)
-                })
-                .when(!on, |segment| {
-                    segment.hover(|style| style.text_color(palette.foreground))
-                })
-                .child(filter.label())
-                .when_some(n, |segment, n| {
-                    segment.child(
-                        div()
-                            .text_color(palette.faint)
-                            .font_weight(FontWeight::NORMAL)
-                            .child(n.to_string()),
-                    )
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
+            let id = format!("resources-filter-{}", filter.label());
+            widgets::segment(id, filter.label(), n, ui.filter == filter, palette).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.sessions_ui.filter = filter;
+                    this.recompute_sessions(cx);
                     cx.notify();
-                }))
+                },
+            ))
         });
         h_flex()
             .gap(px(8.))
             .mb(px(12.))
-            .child(
-                h_flex()
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .border_1()
-                    .border_color(palette.border)
-                    .rounded_full()
-                    .children(segments),
-            )
+            .child(widgets::segments(palette, segments))
             .child(div().flex_1())
-            .when_some(ui.find.clone(), |bar, find| {
-                bar.child(
-                    h_flex()
-                        .debug_selector(|| "resources-find".into())
-                        .h(px(30.))
-                        .w(px(200.))
-                        .px(px(10.))
-                        .gap(px(6.))
-                        .border_1()
-                        .border_color(palette.border)
-                        .rounded(px(radius::CONTROL))
-                        .text_size(px(12.5))
-                        .child(glyph(Lucide::Search, palette.icon))
-                        .child(div().flex_1().min_w(px(0.)).child(Input::new(&find).appearance(false))),
-                )
+            .when_some(ui.find.as_ref(), |bar, find| {
+                bar.child(widgets::find_field("resources-find", find, None, palette))
             })
             .child(self.render_sort(measuring, palette, cx))
     }
@@ -345,29 +338,15 @@ impl ResourcesPage {
         div()
             .relative()
             .child(
-                h_flex()
-                    .id("resources-sort")
-                    .debug_selector(|| "resources-sort".into())
-                    .h(px(30.))
-                    .px(px(10.))
-                    .gap(px(6.))
-                    .border_1()
-                    .border_color(palette.border)
-                    .rounded_full()
-                    .text_size(px(12.5))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(palette.hover))
-                    .child(format!("Sort: {}", picked.label()))
-                    .child(glyph(Lucide::ChevronDown, palette.icon))
-                    .menu_trigger(
-                        open,
-                        cx,
-                        |this| this.sessions_ui.sort_open,
-                        |this, _, cx| {
-                            this.sessions_ui.sort_open = !this.sessions_ui.sort_open;
-                            cx.notify();
-                        },
-                    ),
+                widgets::sort_pill("resources-sort", picked.label(), palette).menu_trigger(
+                    open,
+                    cx,
+                    |this| this.sessions_ui.sort_open,
+                    |this, _, cx| {
+                        this.sessions_ui.sort_open = !this.sessions_ui.sort_open;
+                        cx.notify();
+                    },
+                ),
             )
             .when(open, |anchor| {
                 let rows = Sort::ALL.into_iter().map(|sort| {
@@ -382,6 +361,7 @@ impl ResourcesPage {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.sessions_ui.sort = sort;
                         this.sessions_ui.sort_open = false;
+                        this.recompute_sessions(cx);
                         cx.notify();
                     }))
                 });
@@ -442,7 +422,7 @@ impl ResourcesPage {
     /// The column heads. `sorted` marks the sort in use; none marks nothing.
     fn render_list_header(
         &self,
-        here: &[Line],
+        here: &[String],
         sorted: Option<Sort>,
         palette: Palette,
         cx: &mut Context<Self>,
@@ -482,22 +462,13 @@ impl ResourcesPage {
             .child(div().w(px(ACTIONS_W)).flex_none())
     }
 
-    fn render_list(
-        &self,
-        shown: &[Entry<Line>],
-        cores: u32,
-        sorted: Option<Sort>,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let here: Vec<Line> = shown
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Here(line) => Some(line.clone()),
-                Entry::Going(..) => None,
-            })
-            .collect();
-        let header = self.render_list_header(&here, sorted, palette, cx).into_any_element();
+    fn render_list(&self, cores: u32, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let derived = &self.sessions_ui.derived;
+        let shown = &derived.entries;
+        // The shown rows' ids are the entries still here, in order.
+        let header = self
+            .render_list_header(&self.sessions_ui.shown, derived.sort, palette, cx)
+            .into_any_element();
         let rows: Vec<AnyElement> = if shown.is_empty() {
             vec![
                 div()
@@ -546,13 +517,20 @@ impl ResourcesPage {
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let id = line.row.id.clone();
+        let record = self.sessions_ui.stopping.get(&id).copied();
+        // While it stops, its CPU and memory turn faint: they are on their way out (board T2).
+        let stopping = matches!(record, Some(Stopping::Asked(_)));
         let num = |text: AnyElement, zero: bool, width: f32| {
             div()
                 .w(px(width))
                 .flex_none()
                 .text_right()
                 .text_size(px(12.5))
-                .text_color(if zero { palette.faint } else { palette.foreground })
+                .text_color(if zero || stopping {
+                    palette.faint
+                } else {
+                    palette.foreground
+                })
                 .child(text)
         };
         // A live row's numbers wait with a placeholder until the first sample; a stopped row keeps its real 0. With no
@@ -594,6 +572,16 @@ impl ResourcesPage {
             (Some(bytes), _) => disk_size(bytes).into_any_element(),
             (None, true) => wait("worktree", WORKTREE_BAR).into_any_element(),
             (None, false) => "–".into_any_element(),
+        };
+        // A working dot breathes in a view of its own (`pulse.rs`); less motion holds it still.
+        let still = cx.reduce_motion();
+        // A session asked to stop stops breathing: its dot is the loaded ring until the list says it stopped.
+        let dot = match self.sessions_ui.derived.dots.get(&id) {
+            _ if stopping && line.state.live() => {
+                state_dot(format!("resources-dot-{id}"), State::Loaded(None), still, palette)
+            }
+            Some(pulse) if line.state == State::Working && !still => pulse.clone().into_any_element(),
+            _ => state_dot(format!("resources-dot-{id}"), line.state, still, palette),
         };
         let picked = self.sessions_ui.selection.has(&id);
         let picking = !self.sessions_ui.selection.is_empty();
@@ -653,13 +641,7 @@ impl ResourcesPage {
                             .child(line.detail.clone()),
                     ),
             )
-            .child(state_cell(
-                &id,
-                line.state,
-                self.holds_read,
-                cx.reduce_motion(),
-                palette,
-            ))
+            .child(state_cell(&id, line.state, record, self.holds_read, dot, palette))
             .child(num(cpu_cell, !known || cpu.round() <= 0., CPU_W))
             .child(num(memory_cell, !known || rss == 0, MEMORY_W))
             .child(num(worktree_cell, line.worktree.is_none(), WORKTREE_W))
@@ -679,37 +661,41 @@ impl ResourcesPage {
     fn render_actions(&self, line: &Line, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let id = line.row.id.clone();
         let open = self.sessions_ui.menu.as_deref() == Some(id.as_str());
+        let control = stop_state::pill(self.sessions_ui.stopping.get(&id).copied(), line.state.live());
+        let still = cx.reduce_motion();
         h_flex()
             .w(px(ACTIONS_W))
             .flex_none()
             .justify_end()
+            .items_center()
             .gap(px(2.))
-            .when(line.state.live(), |acts| {
-                let id = id.clone();
-                acts.child(
-                    pill(SharedString::from(format!("resources-stop-{id}")), "Stop", palette).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.host.stop(&id, cx);
-                        },
-                    )),
-                )
+            .when(control != Pill::None, |acts| {
+                acts.child(stop_control(&id, control, still, palette, cx))
             })
-            // A stopped row whose worktree can go offers "Free disk" (S1). It asks first.
-            .when(!line.state.live(), |acts| {
-                let free = self.free_plan_for(&[id.as_str()], &[], cx);
-                if free.is_empty() {
-                    return acts;
-                }
-                acts.child(
-                    pill(SharedString::from(format!("resources-free-{id}")), "Free disk", palette).on_click(
+            // A stopped row whose worktree can go offers "Free disk" (S1), once the check has had its hold (T3). It asks
+            // first, with the plan built on click.
+            .when(
+                control == Pill::None && self.sessions_ui.derived.freeable.contains(&id),
+                |acts| {
+                    let id = id.clone();
+                    let free = pill(SharedString::from(format!("resources-free-{id}")), "Free disk", palette).on_click(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.ask_to_free(free.clone(), cx);
+                            let free = this.free_plan_for(&[id.as_str()], &[], cx);
+                            this.ask_to_free(free, cx);
                         }),
-                    ),
-                )
-            })
+                    );
+                    if still {
+                        acts.child(free)
+                    } else {
+                        acts.child(free.with_animation(
+                            ElementId::Name(format!("resources-free-in-{}", line.row.id).into()),
+                            gpui_kit::Animation::new(motion::HOVER).with_easing(motion::standard),
+                            |free, t| free.opacity(t),
+                        ))
+                    }
+                },
+            )
             .child(
                 div()
                     .id(SharedString::from(format!("resources-more-anchor-{id}")))
@@ -789,7 +775,7 @@ impl ResourcesPage {
                 )
         };
         let close = |this: &mut Self| this.sessions_ui.menu = None;
-        let subsessions = crate::session_rules::below(&id, &self.sessions).len();
+        let subsessions = line.subsessions;
         let stop: Vec<String> = line.state.live().then(|| id.clone()).into_iter().collect();
         let free = self.free_plan_for(&[id.as_str()], &stop, cx);
         menu_box("resources-row-menu", 300., palette)
@@ -824,7 +810,7 @@ impl ResourcesPage {
                     .child(item("stop", Lucide::Square, "Stop", Some(words)).on_click(cx.listener(
                         move |this, _, _, cx| {
                             close(this);
-                            this.host.stop(&id, cx);
+                            this.stop_session(&id, cx);
                             cx.notify();
                         },
                     )))
@@ -960,7 +946,6 @@ fn render_figures(figures: Figures, looks: Looks, palette: Palette) -> impl Into
         }
     };
     let idle = figures.loaded.saturating_sub(figures.working);
-    let cpu = figures.cpu.unwrap_or(0.);
     // "Agents working" needs no sample: it shows once the list is read.
     let working = if looks.read {
         figures.working.to_string().into_any_element()
@@ -1009,17 +994,9 @@ fn render_figures(figures: Figures, looks: Looks, palette: Palette) -> impl Into
             false,
             "Memory used by sessions",
             memory_value,
-            if live && figures.memory_total_mb > 0 {
-                format!(
-                    "{} of {}",
-                    percent(figures.memory_share()),
-                    memory(figures.memory_total_mb)
-                )
-            } else {
-                String::new()
-            },
+            if live { figures.memory_caption() } else { String::new() },
             if live {
-                vec![figures.memory_share() / 100.]
+                figures.memory_meter().to_vec()
             } else {
                 Vec::new()
             },
@@ -1027,39 +1004,50 @@ fn render_figures(figures: Figures, looks: Looks, palette: Palette) -> impl Into
         ))
         .child(fig(
             false,
-            "CPU, last minute",
+            "CPU used by sessions",
             cpu_value,
-            if live && figures.cores > 0 {
-                format!("of {} cores", figures.cores)
-            } else {
-                String::new()
-            },
-            if live { vec![cpu / 100.] } else { Vec::new() },
+            if live { figures.cpu_caption() } else { String::new() },
+            if live { figures.cpu_meter().to_vec() } else { Vec::new() },
             note,
         ))
 }
 
 /// The State column: the live mark and the words. Until the first idle-holds answer, "Loaded" is followed by a
 /// placeholder where its reason will land (board L1).
-fn state_cell(id: &str, state: State, holds_read: bool, still: bool, palette: Palette) -> impl IntoElement {
-    let waits_for_hold = !holds_read && state == State::Loaded(None);
+fn state_cell(
+    id: &str,
+    state: State,
+    record: Option<Stopping>,
+    holds_read: bool,
+    dot: AnyElement,
+    palette: Palette,
+) -> impl IntoElement {
+    let waits_for_hold = !holds_read && state == State::Loaded(None) && record.is_none();
+    let words = stop_state::words(record, state);
+    let asked = matches!(record, Some(Stopping::Asked(_)));
     h_flex()
         .w(px(STATE_W))
         .flex_none()
         .min_w(px(0.))
         .gap(px(8.))
         .text_size(px(12.5))
-        .text_color(if state == State::Working {
+        .text_color(if state == State::Working && !asked {
             palette.foreground
         } else {
             palette.muted
         })
-        .child(state_dot(format!("resources-dot-{id}"), state, still, palette))
-        // New words fade in over `HOVER` (Working, then Loaded · idle 2m).
+        .child(dot)
+        // New words fade in over `HOVER` (Working, then Stopping…, then Stopped).
         .child(page_motion::swap(
             format!("resources-state-{id}"),
-            &state.label(),
-            div().truncate().child(state.label()),
+            &words,
+            div()
+                .debug_selector({
+                    let id = id.to_string();
+                    move || format!("resources-state-{id}")
+                })
+                .truncate()
+                .child(words.clone()),
         ))
         .when(waits_for_hold, |cell| {
             cell.child(
@@ -1093,6 +1081,129 @@ pub(crate) fn state_dot(id: impl Into<SharedString>, state: State, still: bool, 
         State::Loaded(_) => dot.border_1().border_color(palette.icon).into_any_element(),
         State::Stopped | State::Archived => dot.border_1().border_color(palette.border).into_any_element(),
     }
+}
+
+/// The Stop pill's width: the 8 px stop mark, "Stop" and the pill's padding.
+const STOP_W: f32 = 62.;
+/// The pill's width when it reads "Try again", which leaves the mark out so the ⋯ still fits beside it.
+const TRY_AGAIN_W: f32 = 74.;
+/// The circle the pill folds to while it stops and while its check holds (boards T2 and T3).
+const ROUND_W: f32 = 26.;
+
+/// The row's stop control (design `pag_5Ap02ineRhz2`, boards T1–T4), one element whose width eases between its
+/// states over `UI_LONG`, so "Stop" folds into the turning ring and the ring turns into the check in place.
+///
+/// - Stop and Try again: hover eases a fill in over `HOVER`; a press fills it with strong ink.
+/// - Stopping: a quiet circle with `motion::loader`; it ignores clicks.
+/// - Stopped: a check that holds for `stop_state::HOLD`, then fades over `stop_state::FADE`.
+fn stop_control(id: &str, control: Pill, still: bool, palette: Palette, cx: &mut Context<ResourcesPage>) -> AnyElement {
+    let group = SharedString::from(format!("resources-stop-group-{id}"));
+    let width = match control {
+        Pill::Stop => STOP_W,
+        Pill::TryAgain => TRY_AGAIN_W,
+        _ => ROUND_W,
+    };
+    let base = h_flex()
+        .id(SharedString::from(format!("resources-stop-{id}")))
+        .debug_selector({
+            let selector = match control {
+                Pill::Stopping => format!("resources-stopping-{id}"),
+                Pill::Stopped => format!("resources-stopped-{id}"),
+                _ => format!("resources-stop-{id}"),
+            };
+            move || selector.clone()
+        })
+        .group(group.clone())
+        .relative()
+        .h(px(26.))
+        .flex_none()
+        .justify_center()
+        .rounded_full()
+        .overflow_hidden()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM);
+    let control_element = match control {
+        Pill::Stop | Pill::TryAgain => {
+            let label = if control == Pill::Stop { "Stop" } else { "Try again" };
+            let ink = |part: gpui_kit::Stateful<gpui_kit::Div>| {
+                part.group_active(group.clone(), |style| style.text_color(palette.primary_foreground))
+            };
+            let session = id.to_string();
+            base.bg(palette.selected)
+                .text_color(palette.foreground)
+                .cursor_pointer()
+                .child(motion::hover_fill(
+                    SharedString::from(format!("resources-stop-hover-{id}")),
+                    palette.thumb,
+                    13.,
+                ))
+                // The press: strong ink over the fill, painted above the hover's.
+                .child(
+                    div()
+                        .id(SharedString::from(format!("resources-stop-press-{id}")))
+                        .absolute()
+                        .inset_0()
+                        .rounded_full()
+                        .group_active(group.clone(), |style| style.bg(palette.strong)),
+                )
+                .child(
+                    ink(h_flex()
+                        .id(SharedString::from(format!("resources-stop-label-{id}")))
+                        .relative()
+                        .gap(px(6.))
+                        .text_color(palette.foreground))
+                    .when(control == Pill::Stop, |label| {
+                        label.child(
+                            div()
+                                .id(SharedString::from(format!("resources-stop-mark-{id}")))
+                                .size(px(8.))
+                                .rounded(px(2.))
+                                .bg(palette.foreground)
+                                .group_active(group.clone(), |style| style.bg(palette.primary_foreground)),
+                        )
+                    })
+                    .child(label),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.stop_session(&session, cx);
+                }))
+        }
+        Pill::Stopping => base
+            .border_1()
+            .border_color(palette.border)
+            .text_color(palette.muted)
+            // It ignores clicks, and a click on it does not open the sheet either.
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(motion::loader(
+                SharedString::from(format!("resources-stop-ring-{id}")),
+                px(12.),
+                palette.muted,
+            )),
+        Pill::Stopped | Pill::None => base
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(glyph(Lucide::Check, palette.muted).size(px(14.))),
+    };
+    let sized = control_element.with_tween(
+        SharedString::from(format!("resources-stop-width-{id}")),
+        width,
+        motion::Tween::new(motion::UI_LONG, motion::ease_out),
+        |pill, width| pill.w(px(width)),
+    );
+    // The check holds, then fades. Less motion skips the fade: a one-shot animation would end at once, unseen.
+    if control == Pill::Stopped && !still {
+        let length = stop_state::HOLD + stop_state::FADE;
+        let hold = stop_state::HOLD.as_secs_f32() / length.as_secs_f32();
+        return div()
+            .child(sized)
+            .with_animation(
+                ElementId::Name(format!("resources-stop-check-{id}").into()),
+                gpui_kit::Animation::new(length),
+                move |check, t| check.opacity(if t <= hold { 1. } else { 1. - (t - hold) / (1. - hold) }),
+            )
+            .into_any_element();
+    }
+    sized.into_any_element()
 }
 
 /// A small pill button (`.pill.sm`).

@@ -127,7 +127,7 @@ pub(super) fn activity(events: &[StoredEvent], node: &AgentNode) -> Vec<Activity
                 rows.push(Activity {
                     seq: stored.seq,
                     call: Some(id.clone()),
-                    title: Some(name.clone()),
+                    title: Some(nexus_workbench::tool_rows::display_name(name).to_owned()),
                     preview: crew_fold::first_line(
                         ["command", "file_path", "path", "description", "query", "pattern"]
                             .into_iter()
@@ -356,20 +356,6 @@ fn live_subagents(crew: &Crew) -> impl Iterator<Item = &AgentNode> {
 /// How many sub-agents and subsessions are live: the tab's badge.
 pub(super) fn live_count(crew: &Crew) -> usize {
     live_subagents(crew).count()
-}
-
-/// How many live ones are the harness's sub-agents, and how many are subsessions: the line under the conversation
-/// names each.
-pub(super) fn live_split(crew: &Crew) -> (usize, usize) {
-    live_subagents(crew).fold((0, 0), |(agents, sessions), n| match n.kind {
-        AgentKind::Linked => (agents, sessions + 1),
-        _ => (agents + 1, sessions),
-    })
-}
-
-/// When the earliest live sub-agent started, in ms: the clock of the line under the conversation.
-pub(super) fn live_since(crew: &Crew) -> Option<i64> {
-    live_subagents(crew).map(|n| n.started_at).min()
 }
 
 /// Background commands shown before "N more" folds the rest: a session that starts many dev servers, watchers and

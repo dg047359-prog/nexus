@@ -12,7 +12,8 @@ use nexus_client::sessions;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{MAX_KEY, MAX_PROMPT, MAX_TITLE, OrchCode, OrchError, StartChild, refuse};
+use super::{MAX_CLOUD_PROMPT, MAX_KEY, MAX_TITLE, OrchCode, OrchError, StartChild, refuse};
+use crate::PermissionMode;
 use crate::event::SessionAgent;
 use crate::project_lookup::github_repo;
 use crate::store::ThreadRecord;
@@ -72,6 +73,9 @@ pub struct CloudStart {
     pub title: String,
     pub idempotency_key: String,
     pub started_by: StartedBy,
+    /// The child's mode: the one it asked for, never above its parent's chain ([`child_mode`]). Gateway checks it
+    /// against the `startedBy` session's.
+    pub permission_mode: PermissionMode,
 }
 
 impl CloudStart {
@@ -124,7 +128,32 @@ pub trait CloudSessions: Send + Sync + 'static {
     fn stop(&self, id: String) -> BoxFuture<'static, Result<CloudSession, CloudRefusal>>;
     /// The latest page of the events the session's machine stored for `thread`, as Gateway answers it.
     fn history(&self, machine: String, thread: String) -> BoxFuture<'static, Result<Value, CloudRefusal>>;
+    /// Archives the session as the person's Archive does: its machine is deleted and its session stops. A machine
+    /// holding commits that are on no remote stays, and the answer names them. Only the Nexus app deletes machines, so
+    /// elsewhere this refuses ([`NO_ARCHIVE`]).
+    fn archive(&self, _id: String) -> BoxFuture<'static, Result<CloudArchive, CloudRefusal>> {
+        Box::pin(async {
+            Err(CloudRefusal {
+                status: 0,
+                code: None,
+                message: NO_ARCHIVE.into(),
+            })
+        })
+    }
 }
+
+/// How archiving a cloud session went ([`CloudSessions::archive`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudArchive {
+    /// Its machine is deleted and its session stopped.
+    Archived,
+    /// Its machine holds commits that are on no remote, in these worktrees: nothing changed.
+    Unpushed(Vec<String>),
+}
+
+/// Why a cloud session can't be archived here: only the Nexus app deletes the machine it runs on.
+pub(crate) const NO_ARCHIVE: &str = "Only the Nexus app can archive a cloud session: ask the person to archive it \
+                                     from the sidebar.";
 
 /// [`CloudSessions`] over Gateway's HTTP client.
 pub struct GatewaySessions {
@@ -194,22 +223,28 @@ pub(crate) fn refusal_error(refusal: CloudRefusal) -> OrchError {
     error
 }
 
-/// The body of a cloud child's start: its repository from the project's first GitHub remote, its title, and the
-/// parent's session as `startedBy`.
+/// The mode a cloud child runs in: the one it asked for, else its parent's ceiling, and never above that ceiling.
+pub(crate) fn child_mode(asked: Option<PermissionMode>, ceiling: PermissionMode) -> PermissionMode {
+    asked.unwrap_or(ceiling).lower(ceiling)
+}
+
+/// The body of a cloud child's start: its repository from the project's first GitHub remote, its title, the
+/// parent's session as `startedBy`, and its mode under `ceiling`, the parent chain's.
 pub(crate) fn cloud_start(
     child: &StartChild,
     remotes: &[String],
     started_by: StartedBy,
     key: String,
+    ceiling: PermissionMode,
 ) -> Result<CloudStart, OrchError> {
     if let Err(reason) = crate::local_acp::require_builtin(child.agent) {
         return refuse(OrchCode::BadInput, reason);
     }
     let prompt = child.prompt.trim();
-    if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT {
+    if prompt.is_empty() || prompt.chars().count() > MAX_CLOUD_PROMPT {
         return refuse(
             OrchCode::BadInput,
-            format!("A prompt has 1 to {MAX_PROMPT} characters."),
+            format!("A prompt has 1 to {MAX_CLOUD_PROMPT} characters."),
         );
     }
     if prompt.starts_with(super::results::RESULTS_HEADER) {
@@ -230,6 +265,7 @@ pub(crate) fn cloud_start(
         title: title.map_or_else(|| title_of(prompt), str::to_string),
         idempotency_key: key,
         started_by,
+        permission_mode: child_mode(child.permission_mode, ceiling),
     })
 }
 
@@ -269,7 +305,7 @@ impl Workbench {
         if let Some(refusal) = self.start_refusal(parent_id)? {
             return refuse(OrchCode::Halted, refusal);
         }
-        self.cloud_parent_checks(&parent)?;
+        let ceiling = self.cloud_parent_checks(&parent)?;
         let key = match &child.key {
             Some(key) if key.is_empty() || key.chars().count() > MAX_KEY => {
                 return refuse(OrchCode::BadInput, format!("A key has 1 to {MAX_KEY} characters."));
@@ -291,7 +327,7 @@ impl Workbench {
         let project = self.project(&parent.summary.project_id)?;
         // Gateway derives the session's id from the person and the key: the parent's id keeps two parents' keys apart.
         let wire_key = super::keyed_id(parent_id, &key);
-        let start = cloud_start(&child, &project.remotes, started_by, wire_key)?;
+        let start = cloud_start(&child, &project.remotes, started_by, wire_key, ceiling)?;
         let session = sessions.start(start.clone()).await.map_err(refusal_error)?;
         let row = CloudChild {
             id: session.id,
@@ -310,8 +346,9 @@ impl Workbench {
         Ok(row)
     }
 
-    /// Checks the parent's orchestration setting, caller trust and permission mode before a cloud start.
-    fn cloud_parent_checks(&self, parent: &ThreadRecord) -> Result<(), OrchError> {
+    /// Checks the parent's orchestration setting, caller trust and permission mode before a cloud start. Answers the
+    /// highest mode a child may run in: the lowest of the parent's chain.
+    fn cloud_parent_checks(&self, parent: &ThreadRecord) -> Result<PermissionMode, OrchError> {
         if !parent.summary.orchestration {
             return refuse(
                 OrchCode::Off,
@@ -326,7 +363,7 @@ impl Workbench {
         if mode == crate::PermissionMode::Plan {
             return refuse(OrchCode::PlanMode, "A session in Plan only can't start other sessions.");
         }
-        Ok(())
+        Ok(mode)
     }
 
     /// The parent as Gateway knows it: the cloud session it runs as, else its latest Nexus session.

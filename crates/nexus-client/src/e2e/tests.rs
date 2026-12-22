@@ -19,6 +19,7 @@ struct Vectors {
     approvals: Vec<ApprovalVector>,
     thread_keys: Vec<ThreadKeyVector>,
     revocations: Vec<RevocationVector>,
+    reset_cancels: Vec<ResetCancelVector>,
     salts: Salts,
     passkey_prf_label: String,
     passkey_prf_input: String,
@@ -175,6 +176,13 @@ struct ThreadKeyVector {
 #[derive(Deserialize)]
 struct RevocationVector {
     device_id: String,
+    message: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+struct ResetCancelVector {
+    reset_id: String,
     message: String,
     signature: String,
 }
@@ -338,6 +346,14 @@ fn signatures_match_the_vectors_and_gateways_messages() {
     for r in v.revocations {
         check(
             revocation_message(&r.device_id).expect("message"),
+            &r.message,
+            &r.signature,
+        );
+    }
+    assert!(!v.reset_cancels.is_empty());
+    for r in v.reset_cancels {
+        check(
+            reset_cancel_message(&r.reset_id).expect("message"),
             &r.message,
             &r.signature,
         );
@@ -598,8 +614,13 @@ fn messages_are_gateways_colon_separated_texts() {
         revocation_message("dev_1").expect("message"),
         "nexus-device-revoke:v1:dev_1"
     );
+    assert_eq!(
+        reset_cancel_message("dr_1").expect("message").as_bytes(),
+        b"nexus-device-reset-cancel:v1:dr_1"
+    );
     for bad in ["", "dev:1", "dev 1", "dév", &"d".repeat(129)] {
         assert_eq!(revocation_message(bad), Err(E2eError::Field), "{bad:?}");
+        assert_eq!(reset_cancel_message(bad), Err(E2eError::Field), "{bad:?}");
     }
     assert_eq!(thread_key_message("thread-a", 0, "dev_1", &[0]), Err(E2eError::Field));
 }

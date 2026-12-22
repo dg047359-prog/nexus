@@ -400,7 +400,7 @@ export function BotProfile({ row, newestRun, onBack, onChanged, onDeleted, onAsk
         <View style={[styles.group, { backgroundColor: theme.card, borderColor: theme.border }]}>
           <View style={styles.navRow}>
             <Text style={[styles.navLabel, { color: theme.muted }]}>Notifications</Text>
-            <Switch value={false} disabled accessibilityLabel="Notifications" accessibilityState={{ disabled: true, checked: false }} />
+            <Switch value={false} disabled accessibilityLabel="Notifications" />
           </View>
         </View>
         <Text style={[styles.caption, styles.sectionInset, { color: theme.tertiary }]}>{NOTIFICATIONS_CAPTION}</Text>

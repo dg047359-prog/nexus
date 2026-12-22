@@ -228,56 +228,6 @@ fn a_failed_sign_in_is_queued_as_a_client_error_with_codes_only() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[test]
-fn organization_vault_fingerprints_and_invalid_vault_flags_never_contact_gateway() {
-    let dir = std::env::temp_dir().join(format!("nexus-vault-fingerprint-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("folder");
-    let public = dir.join("public-key");
-    std::fs::write(&public, [0u8; 32]).expect("vault export");
-    let (url, requests) = gateway();
-    let config_path = dir.join("config.json");
-    std::fs::write(&config_path, json!({ "url": url, "apiKey": "nx_test" }).to_string()).expect("config");
-    for (flags, expected) in [
-        (vec!["--vault-public-key", public.to_str().expect("path"), "--json"], 0),
-        (vec!["--vault-public-key"], 2),
-        (vec!["--vault-public-key="], 2),
-        (
-            vec!["--vault-public-key", public.to_str().expect("path"), "--fingerprint"],
-            2,
-        ),
-    ] {
-        let capture = Capture(std::rc::Rc::new(Captured::default()));
-        let ctx = Context {
-            config_path: config_path.clone(),
-            io: Box::new(capture.clone()),
-            color: false,
-            env: HashMap::new(),
-            poll_ms: Some(0),
-            hostname: None,
-            cwd: dir.clone(),
-            interactive: false,
-            exe_path: None,
-            columns: None,
-            picker: false,
-        };
-        let argv: Vec<String> = ["devices", "org-key"]
-            .into_iter()
-            .chain(flags)
-            .map(String::from)
-            .collect();
-        assert_eq!(run_cli(&argv, &ctx), expected, "{}", capture.0.err.borrow().join("\n"));
-        if expected == 0 {
-            let output: Value = serde_json::from_str(&capture.0.out.borrow().join("\n")).expect("JSON");
-            assert_eq!(
-                output,
-                json!({ "source": "vault", "fingerprint": "e10e33546b772652b9faffb62b970e29735472a6eba7a68fa7257edb7b8f8dce" })
-            );
-        }
-        assert_eq!(requests.load(Ordering::SeqCst), 0, "vault input must stay offline");
-    }
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 /// A Gateway whose `POST /v1/auth/device` answers `link` as `verification_uri_complete` (`{gateway}` is its own URL);
 /// anything else answers 404, so the login ends at its first poll.
 fn device_gateway(link: &'static str) -> String {
@@ -356,4 +306,55 @@ fn the_device_login_opens_only_a_link_on_its_own_gateway_or_nexus_ui() {
         }
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+#[test]
+fn personal_mcp_help_and_outside_refusal_are_local() {
+    let root = std::env::temp_dir().join(format!("nexus-app-help-{}", std::process::id()));
+    let capture = Capture(std::rc::Rc::new(Captured::default()));
+    let ctx = Context {
+        config_path: root.join("config.json"),
+        io: Box::new(capture.clone()),
+        color: false,
+        env: HashMap::new(),
+        poll_ms: Some(0),
+        hostname: None,
+        cwd: root,
+        interactive: false,
+        exe_path: None,
+        columns: None,
+        picker: false,
+    };
+    let run = |args: &[&str]| {
+        capture.0.out.borrow_mut().clear();
+        let args = args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        assert_eq!(run_cli(&args, &ctx), 0);
+        capture.0.out.borrow().join("\n")
+    };
+    let human = run(&["app", "--help"]);
+    assert!(human.contains("Desktop Code sessions"));
+    assert!(human.contains("mcp.add") && human.contains("mcp.status"));
+    let json_help: Value = serde_json::from_str(&run(&["app", "--help", "--json"])).expect("JSON help");
+    assert_eq!(json_help["personalMcp"]["outsideAccess"], "unavailable");
+    assert_eq!(
+        json_help["personalMcp"]["examples"].as_array().expect("examples").len(),
+        4
+    );
+    assert!(
+        json_help["personalMcp"]["statuses"]
+            .as_array()
+            .expect("statuses")
+            .contains(&json!("applied"))
+    );
+    assert!(human.contains("expired"));
+    assert!(
+        json_help["personalMcp"]["statuses"]
+            .as_array()
+            .expect("statuses")
+            .contains(&json!("expired"))
+    );
+    let refused: Value =
+        serde_json::from_str(&run(&["app", "do", "mcp.add", "test-value", "--json"])).expect("JSON refusal");
+    assert_eq!(refused["status"], "unavailable");
+    assert!(!refused.to_string().contains("test-value"));
 }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use nexus_host::agent_files::AgentFiles;
-use nexus_host::server::{HostInfo, Hub, PROTOCOL, Server, serve_unix};
+use nexus_host::server::{HostInfo, Hub, PROTOCOL, Server};
 use nexus_workbench::api::{AgentInfo, Api, Machine};
 use nexus_workbench::event::{SessionAgent, Usage};
 use nexus_workbench::process::Spawn;
@@ -121,7 +121,8 @@ impl Machine for TestMachine {
     }
 
     fn switch_refusal(&self, target: &nexus_workbench::agent_switch::AgentSwitch) -> Option<String> {
-        self.cloud.as_ref()?.switch_refusal(target)
+        // No home: no agent has signed in on this fixture machine itself.
+        self.cloud.as_ref()?.switch_refusal(target, &Default::default())
     }
 }
 
@@ -193,6 +194,13 @@ fn start_configured(name: &str, terminal: bool, cloud: bool) -> Running {
             cloud: cloud.then(|| AgentFiles::new(root.clone())),
         }),
     );
+    let shells = nexus_workbench::shell_pty::Shells::new(
+        nexus_workbench::process::Shell::sh(),
+        Arc::new(String::new),
+        nexus_workbench::shell_pty::Limits::default(),
+    );
+    // As the host does: a job in the person's shells holds the machine.
+    shells.claim_in(api.workbench());
     let server = Arc::new(Server {
         api: api.clone(),
         hub: hub.clone(),
@@ -209,11 +217,7 @@ fn start_configured(name: &str, terminal: bool, cloud: bool) -> Running {
                 .chain([nexus_workbench::shell_pty::FEATURE.to_string()])
                 .collect(),
         },
-        shells: Some(nexus_workbench::shell_pty::Shells::new(
-            nexus_workbench::process::Shell::sh(),
-            Arc::new(String::new),
-            nexus_workbench::shell_pty::Limits::default(),
-        )),
+        shells: Some(shells),
         local: None,
         provision: Some(nexus_host::provision::Places::with_vars(
             root.clone(),
@@ -224,9 +228,15 @@ fn start_configured(name: &str, terminal: bool, cloud: bool) -> Running {
         tools_host: None,
     });
     let socket = root.join("host.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap_or_else(|e| panic!("{e}"));
     let (stop, stopped) = watch::channel(false);
-    tokio::spawn(serve_unix(listener, server.clone(), stopped));
+    // Windows has no host socket: its tests reach the server through `serve_socket` only.
+    #[cfg(unix)]
+    {
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap_or_else(|e| panic!("{e}"));
+        nexus_task::spawn(nexus_host::server::serve_unix(listener, server.clone(), stopped));
+    }
+    #[cfg(not(unix))]
+    drop(stopped);
     Running {
         root,
         socket,

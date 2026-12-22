@@ -77,7 +77,8 @@ When a rule does not fit your change, follow its reason and say why in the PR bo
 - `crates/nexus-desktop-ui` (`crate::ui` in the app): widgets, tokens, appearance and other view helpers.
   It never calls Gateway, and it cannot import the app.
   It reads and writes the choices it keeps (zoom, theme, language, chat width) through `ui::saved::saved()`.
-  The app installs the store behind it (`services/ui_saved.rs`).
+  The app installs the store behind it with its platform (`services/ui_platform.rs`).
+  Hide a view that needs this computer, CEF or the microphone when `ui::platform::capabilities()` lacks it.
 - `crates/nexus-desktop-gateway` (`crate::gateway` and `crate::backend` in the app): Gateway calls and the events
   they send back.
   `AccountGateway` (`account.rs`) is the signed-in account's handle. The app makes it in `workspace/gateway_access.rs`,
@@ -158,6 +159,29 @@ When a rule does not fit your change, follow its reason and say why in the PR bo
 - Flex shrinks every child at once. `flex_shrink` factors share the missing room in proportion, so all chips in a
   row truncate together. GPUI has no shrink order and no container queries. `render` runs before layout, so a view
   cannot read its own width. To shed items in order, see [When a row runs out of room](#when-a-row-runs-out-of-room).
+
+## Tooltips
+
+A tooltip appears only where it helps.
+Attach every tooltip through `crates/nexus-desktop-ui/src/tooltip.rs`.
+A review rule flags any other tooltip (`.review-bot/rules/tooltips-only-where-they-help.md`).
+
+1. An icon-only control whose icon alone does not say what it does: `tip_icon`, or `tip_icon_keys` with its shortcut.
+   An icon that everyone reads, such as close × or the send arrow beside a text box, gets none.
+2. A disabled control: `tip_disabled` says why. Set it only while the control is disabled.
+3. Text cut with an ellipsis: `tooltip::truncated` shows the full text, only when the text is cut.
+4. A status shown without words, such as a dot, a colour or a badge: `tip_status` names it.
+
+A control with a visible label gets no tooltip.
+A shortcut goes in an icon's tooltip only, as in macOS and VS Code.
+`tip_icon` and `tip_status` also set the accessible name.
+When you remove a tooltip from a control with no visible text, give the control an `aria_label`.
+GPUI Kit's `Button` takes `ButtonTip` instead.
+
+The first tooltip shows after `motion::TOOLTIP_DELAY` (1 s).
+While a tooltip shows, and for `motion::TOOLTIP_HANDOFF` (500 ms) after it hides, the next one shows at once.
+`tooltip::install` sets this timing for GPUI and for GPUI Kit when the app starts.
+GPUI reads it when the pointer enters a control (`TooltipTiming`, `vendor/README.md`).
 
 ## When a row runs out of room
 

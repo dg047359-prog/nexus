@@ -108,7 +108,9 @@ fn with_default(efforts: Vec<(Effort, &'static str)>) -> Vec<Option<Effort>> {
 impl Workspace {
     /// A Code screen is on screen: Code's keys are its, as when the Nexus app's Code page claims the keyboard.
     pub(super) fn on_code_screen(&self) -> bool {
-        self.workspace_open() && matches!(self.view, View::Code(_) | View::NewCode)
+        self.org_scope.active_board().is_none()
+            && self.workspace_open()
+            && matches!(self.view, View::Code(_) | View::NewCode)
     }
 
     /// The open session's id, on its Code screen.
@@ -163,7 +165,13 @@ impl Workspace {
             .servers
             .iter()
             .map(|server| server.id.as_str())
-            .chain(self.cloud_machines.iter().map(|machine| machine.id.as_str()))
+            .chain(
+                self.cloud_ui
+                    .sessions
+                    .machines()
+                    .iter()
+                    .map(|machine| machine.id.as_str()),
+            )
             .collect();
         let mut loose = loose;
         loose.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
@@ -279,13 +287,30 @@ impl Workspace {
             self.update_session(Some(next), None, None, cx);
         } else {
             // OpenCode steps through the models its route runs, so a step never lands on one the launch drops.
-            let models = if self.code_form.agent == SessionAgent::Opencode {
+            let cloud_gateway = self.code_form.agent == SessionAgent::Opencode
+                && self.opencode_sets() == super::opencode_rows::RowSets::Gateway;
+            let models = if cloud_gateway {
+                // Cycling cannot change a saved plan to Gateway. Only a pick in the panel can do that.
+                if !self.opencode_on_gateway(SessionAgent::Opencode) {
+                    return;
+                }
+                super::model_menu::listed_models(&self.cloud_opencode_models())
+            } else if self.code_form.agent == SessionAgent::Opencode {
                 super::model_menu::listed_models(&self.opencode_route_models(SessionAgent::Opencode))
             } else {
                 self.agent_models(self.code_form.agent)
             };
             let ids: Vec<String> = models.into_iter().map(|model| model.id).collect();
-            let next = cycle::next_model(&cycle::latest_models(&ids), self.code_form.model.as_deref());
+            let latest = cycle::latest_models(&ids);
+            let next = if cloud_gateway {
+                // Cloud lists explicit Gateway ids only, not the computer's default.
+                let Some(next) = cycle::next_of(&latest, &self.code_form.model.clone().unwrap_or_default()) else {
+                    return;
+                };
+                Some(next)
+            } else {
+                cycle::next_model(&latest, self.code_form.model.as_deref())
+            };
             self.code_form.effort = self.launch_row_effort(&LaunchRow {
                 agent: self.code_form.agent,
                 model: next.clone(),
@@ -296,10 +321,10 @@ impl Workspace {
         }
     }
 
-    /// Mod+Alt+P: the account chip's menu, on New session when the agent has two or more plan accounts here.
+    /// Mod+Alt+P: the gauge's popover on New session, with who pays and the plan accounts new sessions start on.
     fn on_account_menu(&mut self, _: &AccountMenu, window: &mut Window, cx: &mut Context<Self>) {
-        if self.take_code_key(window, cx) && self.open_session().is_none() && self.has_account_chip() {
-            self.toggle_launch_menu(LaunchMenu::Account, window, cx);
+        if self.take_code_key(window, cx) && self.open_session().is_none() {
+            self.toggle_gauge(cx);
         }
     }
 
@@ -402,7 +427,7 @@ impl Workspace {
             return;
         }
         if let Some(branch) = self.key_session().and_then(|session| session.branch) {
-            cx.write_to_clipboard(ClipboardItem::new_string(branch));
+            crate::ui::clipboard::write(branch, cx);
         }
     }
 
@@ -514,6 +539,8 @@ pub(super) mod tests {
     /// A Code session at rest in "project", titled by its id: also the session name tag tests' fixture.
     pub(in crate::workspace) fn session(id: &str) -> CodeSession {
         CodeSession {
+            profile_name: None,
+            profile_icon: None,
             saved_provider: false,
             linked: None,
             name: None,
@@ -521,6 +548,7 @@ pub(super) mod tests {
             acted_at: 0,
             account: None,
             connection: None,
+            native_commands: None,
             interrupted: false,
             live: false,
             started_mode: None,

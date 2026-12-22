@@ -100,11 +100,15 @@ pub fn serve() -> Option<i32> {
     }
     #[cfg(unix)]
     {
+        use nexus_workbench::app_actions::acp_setup::set_desktop_service_blocker;
+
         let args: Vec<String> = args.collect();
+        set_desktop_service_blocker(crate::code_run::desktop_service_blocker());
         // Agy in the service runs with Settings' Sandbox switch, read each time it starts, as in the app.
         nexus_host::local::set_antigravity_sandbox(std::sync::Arc::new(|| {
             crate::desktop_settings::load().antigravity_sandboxed()
         }));
+        nexus_host::local::set_desktop_secrets(nexus_desktop_services::agent_sandbox::service_secrets);
         nexus_host::local::set_subsessions_source(|| crate::desktop_settings::load().subsessions());
         // The service runs the person's hooks (Settings › Hooks); it shows no notifications.
         if let Some(source) = nexus_desktop_core::hooks::FromSettings::in_config_dir(None) {
@@ -115,6 +119,7 @@ pub fn serve() -> Option<i32> {
         nexus_host::local::set_plans(std::sync::Arc::new(|| {
             crate::code_run::app_hooks::read_plans().unwrap_or_default()
         }));
+        nexus_workbench::usage::install_service_usage_reader(crate::code_run::app_hooks::read_usage_report_plans);
         Some(nexus_host::local::main(&args))
     }
     #[cfg(not(unix))]

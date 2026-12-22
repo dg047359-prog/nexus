@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
 
-use super::{Fetch, PARENT, Setup, SiblingAuth, plan_at};
+use super::{Fetch, Setup, SiblingAuth, plan_at};
 use crate::clone::{self, GithubAuth, Progress};
 
 /// How many clones run at the same time: enough for a usual project, few enough for a small machine's network.
@@ -18,11 +18,18 @@ struct Job<'a> {
     auth: &'a GithubAuth,
 }
 
-/// Clones the project's other repositories beside the primary, at most [`AT_ONCE`] at the same time. Siblings with one
-/// folder clone one after another, in their order, as before: a later one finds the folder taken only when an earlier
-/// clone is there. Each folder is saved before git starts. One that fails is left out with why, in the siblings'
-/// order, and the others go on.
-pub(super) fn clone_siblings(setup: &Setup, siblings: &[SiblingAuth], home: &Path, path: &str, fetch: Fetch) {
+/// Clones the project's other repositories beside the primary, in `parent` (`~` or `~/<project folder>`), at most
+/// [`AT_ONCE`] at the same time. Siblings with one folder clone one after another, in their order, as before: a later
+/// one finds the folder taken only when an earlier clone is there. Each folder is saved before git starts. One that
+/// fails is left out with why, in the siblings' order, and the others go on.
+pub(super) fn clone_siblings(
+    setup: &Setup,
+    siblings: &[SiblingAuth],
+    parent: &str,
+    home: &Path,
+    path: &str,
+    fetch: Fetch,
+) {
     let mut failed: Vec<Option<String>> = vec![None; siblings.len()];
     let mut groups: Vec<Vec<Job>> = Vec::new();
     for (index, sibling) in siblings.iter().enumerate() {
@@ -37,7 +44,8 @@ pub(super) fn clone_siblings(setup: &Setup, siblings: &[SiblingAuth], home: &Pat
     let workers = AT_ONCE.min(groups.len());
     let queue = Mutex::new(VecDeque::from(groups));
     let results = Mutex::new(Vec::new());
-    let running = Running::new(setup);
+    let publish = |progress| setup.progress(progress);
+    let running = Running::new(&publish);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -46,7 +54,7 @@ pub(super) fn clone_siblings(setup: &Setup, siblings: &[SiblingAuth], home: &Pat
                     let next = lock(&queue).pop_front();
                     let Some(group) = next else { break };
                     for job in group {
-                        let result = clone_one(setup, &running, &job, home, path, fetch);
+                        let result = clone_one(setup, &running, &job, parent, home, path, fetch);
                         lock(&results).push((job.index, result));
                     }
                 }
@@ -79,8 +87,16 @@ fn job(index: usize, sibling: &SiblingAuth) -> Result<Job<'_>, String> {
 }
 
 /// Clones one sibling into its folder, saved before git starts.
-fn clone_one(setup: &Setup, running: &Running, job: &Job, home: &Path, path: &str, fetch: Fetch) -> Result<(), String> {
-    let dest = clone::destination(PARENT, &job.plan.name, home)?;
+fn clone_one(
+    setup: &Setup,
+    running: &Running,
+    job: &Job,
+    parent: &str,
+    home: &Path,
+    path: &str,
+    fetch: Fetch,
+) -> Result<(), String> {
+    let dest = clone::destination(parent, &job.plan.name, home)?;
     setup.sibling_at(&dest);
     running.start(job.repo);
     let report = |progress: Progress| running.report(job.repo, progress);
@@ -92,14 +108,14 @@ fn clone_one(setup: &Setup, running: &Running, job: &Job, home: &Path, path: &st
 /// The clones that run now, each with git's last progress, so that the progress tells the truth: git's own progress
 /// while one runs, and the repositories' names while several run.
 struct Running<'a> {
-    setup: &'a Setup,
+    publish: &'a (dyn Fn(Progress) + Sync),
     repos: Mutex<Vec<(String, Option<Progress>)>>,
 }
 
 impl<'a> Running<'a> {
-    fn new(setup: &'a Setup) -> Self {
+    fn new(publish: &'a (dyn Fn(Progress) + Sync)) -> Self {
         Running {
-            setup,
+            publish,
             repos: Mutex::new(Vec::new()),
         }
     }
@@ -124,8 +140,11 @@ impl<'a> Running<'a> {
         let mut repos = lock(&self.repos);
         if let Some((_, last)) = repos.iter_mut().find(|(running, _)| running == repo) {
             *last = Some(progress);
+            // With several clones, only start and stop change the names we show.
+            if repos.len() == 1 {
+                self.show(&repos);
+            }
         }
-        self.show(&repos);
     }
 
     /// One clone: git's last progress for it, or its name before git says anything. Several: their names.
@@ -137,7 +156,7 @@ impl<'a> Running<'a> {
                 Progress::stage(&format!("Cloning {}", names.join(", ")))
             }
         };
-        self.setup.progress(progress);
+        (self.publish)(progress);
     }
 }
 

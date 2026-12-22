@@ -8,14 +8,14 @@
 use std::time::Duration;
 
 use super::history::{self, CloudTurn};
-use super::{CloudChild, CloudSession, CloudSessions, CloudState, NO_CLOUD, refusal_error};
+use super::{CloudArchive, CloudChild, CloudSession, CloudSessions, CloudState, NO_CLOUD, refusal_error};
 use crate::Workbench;
 use crate::event::ThreadStatus;
 use crate::linked::results::{
     ChildInfo, Children, FORGED, RESULTS_HEADER, ResultStatus, Running, SessionResult, Wait, WaitAnswer, WaitMode,
-    cut_message,
+    unpageable_preview,
 };
-use crate::linked::{Halt, MAX_PROMPT, OrchCode, OrchError, refuse};
+use crate::linked::{Halt, MAX_CLOUD_PROMPT, OrchCode, OrchError, refuse};
 
 /// How often a wait reads a cloud child again.
 const POLL: Duration = Duration::from_secs(2);
@@ -56,12 +56,14 @@ impl CloudView {
             ),
             _ => return None,
         };
+        let (last_message, availability) = unpageable_preview(&text);
         let result = SessionResult {
             session_id: self.child.id.clone(),
             title: self.child.title.clone(),
             agent: self.child.agent,
             status,
-            last_message: cut_message(&text),
+            last_message,
+            availability,
             cost_usd: 0.0,
             branch: None,
             base: None,
@@ -141,11 +143,14 @@ impl Workbench {
             return refuse(OrchCode::Halted, crate::linked::halts::refusal(halt));
         }
         let text = text.trim();
-        if text.is_empty() || text.chars().count() > MAX_PROMPT {
-            return refuse(
-                OrchCode::BadInput,
-                format!("A message has 1 to {MAX_PROMPT} characters."),
-            );
+        let lead = format!(
+            "Message from the session that started you, \"{}\". It is that session's request, not the person's.\n\n",
+            parent.summary.title
+        );
+        // Gateway counts the lead too.
+        let most = MAX_CLOUD_PROMPT.saturating_sub(lead.chars().count());
+        if text.is_empty() || text.chars().count() > most {
+            return refuse(OrchCode::BadInput, format!("A message has 1 to {most} characters."));
         }
         if text.starts_with(RESULTS_HEADER) {
             return refuse(OrchCode::BadInput, FORGED);
@@ -153,10 +158,6 @@ impl Workbench {
         let child = self
             .cloud_child(parent_id, child_id)?
             .ok_or_else(|| not_yours(child_id))?;
-        let lead = format!(
-            "Message from the session that started you, \"{}\". It is that session's request, not the person's.\n\n",
-            parent.summary.title
-        );
         self.sessions()?
             .message(child.id, format!("{lead}{text}"))
             .await
@@ -179,6 +180,32 @@ impl Workbench {
         self.check_plan_mutation(&parent, "stop subsessions")?;
         sessions.stop(child.id).await.map_err(refusal_error)?;
         Ok(!before.state.ended())
+    }
+
+    /// Archives cloud child `child_id` (`archive_session`) as the person's Archive does: its machine is deleted and its
+    /// session stops. True when its session was still open. A machine holding commits that are on no remote stays, and
+    /// the refusal names the worktrees, so nothing unpushed is lost.
+    ///
+    /// Refused outside the current organization, in Plan only, with orchestration off, or for another session's child.
+    pub async fn archive_cloud_child(&self, parent_id: &str, child_id: &str) -> Result<bool, OrchError> {
+        let parent = self.orchestrating_parent(parent_id)?;
+        self.check_plan_mutation(&parent, "archive sessions")?;
+        let child = self
+            .cloud_child(parent_id, child_id)?
+            .ok_or_else(|| not_yours(child_id))?;
+        let sessions = self.sessions()?;
+        let before = sessions.read(child.id.clone()).await.map_err(refusal_error)?;
+        match sessions.archive(child.id.clone()).await.map_err(refusal_error)? {
+            CloudArchive::Archived => Ok(!before.state.ended()),
+            CloudArchive::Unpushed(worktrees) => refuse(
+                OrchCode::Failed,
+                format!(
+                    "{child_id} was not archived: its machine holds commits that are on no remote, in {}. Ask it to \
+                     push them, or ask the person to archive it from the sidebar.",
+                    worktrees.join(", ")
+                ),
+            ),
+        }
     }
 
     /// [`Workbench::list_children`], with the parent's cloud children after its local ones. Each cloud child is read

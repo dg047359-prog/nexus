@@ -240,13 +240,6 @@ impl Range {
         }
     }
 
-    pub(super) fn tip(self) -> String {
-        match self {
-            Range::Last(days) => format!("Last {days} days"),
-            Range::Month => "Since the 1st, UTC: the budget's month".into(),
-        }
-    }
-
     /// The range's days on `today` (days since 1970), and the days it compares against. This month compares against
     /// the same days of last month, cut at its end: Nov 1 to 30 against Oct 1 to 30, Mar 1 to 31 against Feb 1 to 28.
     pub(super) fn span(self, today: i64) -> Span {
@@ -310,6 +303,37 @@ impl Spend {
             period: text_of(value, "budgetPeriod"),
             resets_at: text_of(value, "resetsAt"),
         })
+    }
+
+    /// The period the budget and `spent` cover: a day, a week or a month.
+    pub(super) fn budget_period(&self) -> BudgetPeriod {
+        BudgetPeriod::of(self.period.as_deref())
+    }
+
+    /// The first day of the budget's current period, as days since the epoch: a day or a week before `resetsAt`,
+    /// else the first of `today`'s month.
+    pub(super) fn period_start(&self, today: i64) -> i64 {
+        let reset_day = self
+            .resets_at
+            .as_deref()
+            .and_then(chrono_lite::parse)
+            .map(|at| at.div_euclid(86_400));
+        match (self.budget_period(), reset_day) {
+            (BudgetPeriod::Day, Some(reset)) => reset - 1,
+            (BudgetPeriod::Week, Some(reset)) => reset - 7,
+            _ => first_of_month(today),
+        }
+    }
+}
+
+/// Overview's "Active people" figure: the people with a session started in the range, as the web counts active
+/// engineers, so a person on their own plan with no metered spend counts. None when the sessions read failed, is not
+/// the organization's, or has no count: the figure then leaves the board, never a 0.
+pub(super) fn active_people(sessions: &Load<Option<SessionStats>>) -> Option<String> {
+    match sessions {
+        Load::Loading => Some("…".into()),
+        Load::Ready(Some(stats)) if !stats.member => stats.people.map(ui::count),
+        _ => None,
     }
 }
 
@@ -911,14 +935,21 @@ pub(super) enum Tab {
     Breakdown,
     Adoption,
     Calls,
+    CodingAgents,
+    Cloud,
+    Artifacts,
     Limits,
 }
 
-pub(super) const TABS: [(Tab, &str); 5] = [
+/// Every tab in order. Cloud and Artifacts show only to owners and admins (`org::tab_shown`).
+pub(super) const TABS: [(Tab, &str); 8] = [
     (Tab::Overview, "Overview"),
     (Tab::Breakdown, "Breakdown"),
     (Tab::Calls, "Calls"),
     (Tab::Adoption, "Adoption"),
+    (Tab::CodingAgents, "Coding agents"),
+    (Tab::Cloud, "Cloud"),
+    (Tab::Artifacts, "Artifacts"),
     (Tab::Limits, "Limits"),
 ];
 

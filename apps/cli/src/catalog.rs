@@ -916,7 +916,7 @@ pub fn help_groups() -> Vec<HelpGroup> {
             ),
             (
                 "analytics [--by team]",
-                "Usage by team, person, model, provider, key, product or day (--depth, --under, --from, --to)",
+                "Usage by team, person, model, provider, key, product or day (--depth, --under, --from, --to); also coding-agents, cloud, artifacts, adoption",
             ),
             (
                 "budget set|show org|team/<slug> …",
@@ -1096,6 +1096,7 @@ pub fn help_groups() -> Vec<HelpGroup> {
                 "agents setup <agent>",
                 "How to run an agent through Gateway, from its recipe: the limits first, then each step",
             ),
+            ("usage [agent] [--model M]", "Show quota for local agent subscriptions"),
             ("memory <command>", "Manage local shared memory for coding agents"),
             (
                 "recordings [list|show|path|frames]",
@@ -1191,6 +1192,10 @@ const ENVIRONMENT: &[(&str, &str)] = &[
     (
         "NEXUS_ANTIGRAVITY_AUTH",
         "subscription, its only route: the route nexus agy takes in this shell (Antigravity runs on your Google AI plan)",
+    ),
+    (
+        "NEXUS_OPENCODE_AUTH",
+        "subscription, its only route: run nexus opencode on the provider you configured in OpenCode",
     ),
     #[cfg(feature = "grok")]
     ("NEXUS_GROK_AUTH", "subscription: run nexus grok on your Grok plan"),
@@ -1325,6 +1330,19 @@ const FLAG_TEXT: &[(&str, &str)] = &[
         "Confirm the approver without a prompt: the code its own screen shows",
     ),
     ("devices revoke --yes", "Revoke without asking"),
+    (
+        "devices reset --code",
+        "The one-time code your admin gave you, for `nexus devices reset claim`",
+    ),
+    (
+        "devices reset --name",
+        "This computer's name when it claims the reset (default: nexus CLI on <hostname>)",
+    ),
+    ("devices recover --code", "The one-time device reset code"),
+    (
+        "devices recover --name",
+        "This computer's name (default: nexus CLI on <hostname>)",
+    ),
     (
         "devices serve --install",
         "Start it at login from now on, and now: a launchd agent on macOS, a systemd user unit on Linux. Not on Windows",
@@ -1494,11 +1512,18 @@ const FLAG_TEXT: &[(&str, &str)] = &[
         "billing after-the-fact --dry-run",
         "Say what would change, and change nothing",
     ),
-    ("analytics --from", "From this day (YYYY-MM-DD)"),
+    (
+        "analytics --from",
+        "From this day (YYYY-MM-DD); without --from or --days, the current month in UTC, as on the web",
+    ),
     ("analytics --team", "Only this team's usage"),
     (
+        "analytics --depth",
+        "With --by team: roll teams up to this level (default 1, the top teams, as on the web); all for each team's own spend",
+    ),
+    (
         "analytics --person",
-        "With --csv or --jsonl: only this person's usage (a user id)",
+        "me for only your own usage; with --csv or --jsonl, any person (a user id)",
     ),
     (
         "analytics --model",
@@ -1529,6 +1554,22 @@ const FLAG_TEXT: &[(&str, &str)] = &[
         "With --csv or --jsonl: continue a file the row limit stopped, from its manifest's nextCursor",
     ),
     (
+        "analytics cloud --csv",
+        "Write the Cloud file as CSV. Find its manifest in the audit log",
+    ),
+    (
+        "analytics cloud --jsonl",
+        "Write the Cloud file as JSON Lines. Its last line is the manifest",
+    ),
+    (
+        "analytics artifacts --csv",
+        "Write the authors file as CSV. Find its manifest in the audit log",
+    ),
+    (
+        "analytics artifacts --jsonl",
+        "Write the authors file as JSON Lines. Its last line is the manifest",
+    ),
+    (
         "spend --from",
         "With --by, calls, --csv or --jsonl: from this day (YYYY-MM-DD, UTC; at most 366 days in all)",
     ),
@@ -1544,6 +1585,7 @@ const FLAG_TEXT: &[(&str, &str)] = &[
         "spend --person",
         "With calls, --csv or --jsonl: only this person's calls (a user id)",
     ),
+    ("usage --model", "Show quota for this model"),
     (
         "spend --model",
         "With calls, --csv or --jsonl: only this model; - for calls with none",
@@ -1891,6 +1933,10 @@ const FLAG_TEXT: &[(&str, &str)] = &[
     ),
     ("sessions --archived", "Archived sessions too"),
     ("sessions --limit", "At most this many sessions (1 to 200, default 50)"),
+    (
+        "sessions --pr",
+        "Only the sessions that hold this pull request (its link or owner/repo#N), its owner first",
+    ),
     ("sessions --turns", "How many of the latest turns (1 to 20, default 3)"),
     ("sessions --timeout", "Wait up to this many seconds (default 1800)"),
     ("sessions --model", "The model; default: the project's"),
@@ -1916,6 +1962,10 @@ const FLAG_TEXT: &[(&str, &str)] = &[
         "The session's unique name, which Claude Code's ListAgents and SendMessage reach it by",
     ),
     ("sessions name --clear", "Remove the session's name"),
+    (
+        "sessions send --key",
+        "In a session: the same key again within 24 hours sends nothing again; default: a key from the sender, target and text",
+    ),
     (
         "sessions start --cloud",
         "Start a headless cloud session through Gateway, signed in, not in Nexus for desktop",
@@ -1980,6 +2030,15 @@ const FLAG_TEXT: &[(&str, &str)] = &[
     (
         "agy --model",
         "agy's own flag: the model it runs, by its id (auto is not available)",
+    ),
+    ("opencode --json", "A JSON summary on stdout when OpenCode exits"),
+    (
+        "opencode --subscription",
+        "Run on the provider you configured in OpenCode, the default (also NEXUS_OPENCODE_AUTH=subscription)",
+    ),
+    (
+        "opencode --team",
+        "The team this session is attributed to (also NEXUS_TEAM)",
     ),
     #[cfg(feature = "grok")]
     ("grok --json", "A JSON summary on stdout when Grok exits"),
@@ -2470,17 +2529,55 @@ pub fn command_catalog(version: &str) -> Value {
                 ],
             )
         }),
-        command(lit(
-            "analytics",
-            "nexus analytics [--by team|person|model|provider|key|product|day] [--days N] [--from D] [--to D] [--team T] [--depth N] [--under T] [--person P] [--model M] [--provider P] [--product P] [--csv | --jsonl] [--cursor C] [--out F]",
-            "Usage by team, person, model, provider, key, product or day, with a daily series",
-            &[
-                "nexus analytics --by team --days 7",
-                "nexus analytics --by model --json",
-                "nexus analytics --csv --days 30 > usage.csv",
-                "nexus analytics --jsonl --team web --out usage.jsonl",
-            ],
-        )),
+        command(Literal {
+            after: vec![(
+                "subcommands",
+                subcommands(merge_rows(
+                    "analytics",
+                    &[
+                        (
+                            "coding-agents [--days N] [--from D] [--to D]",
+                            "Coding agent sessions, outcomes, pull requests and own-plan usage",
+                        ),
+                        (
+                            "cloud [--days N] [--from D] [--to D]",
+                            "Show cloud spend, sessions started and machine hours. The file has one row per day and user ID",
+                        ),
+                        (
+                            "cloud (--csv | --jsonl) [--days N] [--from D] [--to D] [--cursor C] [--out F]",
+                            "Export cloud sessions and machine and plan time by day and user ID",
+                        ),
+                        (
+                            "artifacts [--days N] [--from D] [--to D]",
+                            "Show artifact shares and their reach outside the organization. The file lists every author by user ID",
+                        ),
+                        (
+                            "artifacts (--csv | --jsonl) [--days N] [--from D] [--to D] [--cursor C] [--out F]",
+                            "Export every author by user ID, with their rank and share count",
+                        ),
+                        (
+                            "adoption [--days N] [--from D] [--to D]",
+                            "Active engineers per day, by product",
+                        ),
+                    ],
+                )),
+            )],
+            ..lit(
+                "analytics",
+                "nexus analytics [--by team|person|model|provider|key|product|day] [--days N] [--from D] [--to D] [--team T] [--depth N|all] [--under T] [--person me|P] [--model M] [--provider P] [--product P] [--csv | --jsonl] [--cursor C] [--out F]",
+                "Show daily usage by team, person, model, provider, key, product or day. Use a subcommand to read another Usage tab.",
+                &[
+                    "nexus analytics --by team --days 7",
+                    "nexus analytics coding-agents --days 30",
+                    "nexus analytics adoption --from 2026-12-01 --json",
+                    "nexus analytics --by model --json",
+                    "nexus analytics --csv --days 30 > usage.csv",
+                    "nexus analytics --jsonl --team web --out usage.jsonl",
+                    "nexus analytics cloud --jsonl --out cloud.jsonl",
+                    "nexus analytics artifacts --csv --out authors.csv",
+                ],
+            )
+        }),
         command(lit(
             "budget",
             "nexus budget set org|team/<slug> <amount>/<day|week|month> [--mode hard_stop] [--warn-at 80] [--dry-run]",
@@ -2995,11 +3092,11 @@ pub fn command_catalog(version: &str) -> Value {
             )
         }),
     ];
-    for entry in Agent::ALL
+    for launcher in Agent::ALL
         .into_iter()
         .filter(|&agent| crate::agents::launch_available(agent))
-        .map(Agent::entry)
     {
+        let entry = launcher.entry();
         // Named by its command (`agy`), not its id.
         let (agent, label, plan) = (entry.identity.executable, entry.identity.name, entry.identity.plan);
         let example = format!("nexus {agent} {}", entry.session.example);
@@ -3008,11 +3105,19 @@ pub fn command_catalog(version: &str) -> Value {
             commands.push(command(Literal {
                 name: agent,
                 usage: format!("nexus {agent} [--json] [--subscription] [--team <slug>] [--] [{agent} args…]"),
-                description: format!(
-                    "{label} on your own {plan} plan: its calls go straight to {}, and Nexus records the session",
-                    entry.identity.vendor
-                ),
-                flags: Some(flags_of("--json --subscription --team <slug> --model <id>", agent)),
+                description: {
+                    let (own, _, to) = crate::agents::plan_route(launcher);
+                    format!("{label} on {own}: its calls go straight to {to}, and Nexus records the session")
+                },
+                // OpenCode's TUI takes no model flag.
+                flags: Some(flags_of(
+                    if entry.billing.configured_provider.is_some() {
+                        "--json --subscription --team <slug>"
+                    } else {
+                        "--json --subscription --team <slug> --model <id>"
+                    },
+                    agent,
+                )),
                 examples: vec![
                     example,
                     format!("nexus {agent} --team web"),
@@ -3134,6 +3239,12 @@ pub fn command_catalog(version: &str) -> Value {
             "nexus runner help",
         ],
     )));
+    commands.push(command(lit(
+        crate::usage::COMMAND,
+        crate::usage::SYNOPSIS,
+        "Show quota for local agent subscriptions without a Nexus sign-in. Antigravity needs a launcher that runs without PATH lookup.",
+        &["nexus usage", "nexus usage agy --model 'Gemini 4 Neon' --json"],
+    )));
     commands.push(command(Literal {
         after: vec![(
             "subcommands",
@@ -3196,17 +3307,9 @@ pub fn command_catalog(version: &str) -> Value {
         )],
         ..lit(
             "devices",
-            "nexus devices [list|pair|revoke|org-key|control|trust|serve|phone|folders] [--json]",
-            "Your devices for end-to-end encrypted session sync. Signing in makes this computer trusted when Gateway trusts every device you sign in on; otherwise pair it. Then its nexus claude and nexus codex sessions show in Nexus UI. Revoke a device here. With serve, your phone starts sessions on this computer without the desktop app",
-            &[
-                "nexus devices pair",
-                "nexus devices",
-                "nexus devices control",
-                "nexus devices trust gateway",
-                "nexus devices folders add ~/code/app",
-                "nexus devices serve --install",
-                "nexus devices revoke dev_…",
-            ],
+            "nexus devices [list|revoke] [--json]",
+            "Your devices: this computer and the others signed in to your account. Revoke a device here",
+            &["nexus devices", "nexus devices revoke dev_…"],
         )
     }));
     commands.push(command(lit(

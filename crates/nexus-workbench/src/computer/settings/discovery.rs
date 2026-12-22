@@ -42,6 +42,14 @@ fn model_id(agent: SessionAgent, value: &str) -> String {
 fn valid_model(id: &str) -> bool {
     !id.is_empty() && id.chars().count() <= 256 && !id.chars().any(char::is_control)
 }
+// Deduplicating the finite Effort enum bounds the list without dropping a model's highest level.
+fn model_efforts(agent: SessionAgent, mut efforts: Vec<Effort>) -> Vec<Effort> {
+    let features = crate::harness::harness(agent).session_features();
+    efforts.retain(|level| features.accepts_advertised_effort(*level));
+    efforts.sort();
+    efforts.dedup();
+    efforts
+}
 fn installed_models(agent: SessionAgent, models: Option<&[crate::agent_models::Model]>) -> Vec<ModelChoice> {
     let mut seen = HashSet::new();
     models
@@ -52,14 +60,10 @@ fn installed_models(agent: SessionAgent, models: Option<&[crate::agent_models::M
             if !valid_model(&id) || !seen.insert(id.clone()) {
                 return None;
             }
-            let mut efforts = m.efforts.clone();
-            efforts.sort();
-            efforts.dedup();
-            efforts.truncate(8);
             Some(ModelChoice {
                 id,
                 name: label(&m.name, 256),
-                efforts,
+                efforts: model_efforts(agent, m.efforts.clone()),
             })
         })
         .take(128)
@@ -88,7 +92,7 @@ fn catalog_models(
                     model_id(agent, &m.id) == id || m.resolved_id.as_ref().is_some_and(|r| model_id(agent, r) == id)
                 })
             });
-            let mut efforts = m
+            let efforts = m
                 .pointer("/reasoning/efforts")
                 .and_then(Value::as_array)
                 .map(|values| {
@@ -98,13 +102,10 @@ fn catalog_models(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_else(|| native.map(|m| m.efforts.clone()).unwrap_or_default());
-            efforts.sort();
-            efforts.dedup();
-            efforts.truncate(8);
             Some(ModelChoice {
                 id: id.into(),
                 name: label(m["name"].as_str().unwrap_or(id), 256),
-                efforts,
+                efforts: model_efforts(agent, efforts),
             })
         })
         .take(128)
@@ -249,7 +250,7 @@ fn profile_env(
     profiles: &AccountProfiles,
 ) -> HashMap<String, String> {
     let mut env = env.clone();
-    if let Some(account) = profiles.get(&agent)
+    if let Some(account) = crate::accounts::config_dir(profiles.get(&agent).map(PathBuf::as_path))
         && let Some(variable) = crate::accounts::account_variable(agent)
     {
         env.insert(variable.into(), account.to_string_lossy().into_owned());
@@ -273,7 +274,7 @@ async fn agent_choices(
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let probe_env = auth_env.clone();
-        tokio::task::spawn_blocking(move || {
+        nexus_task::spawn_blocking(move || {
             // An agent without a sign-in check (`None`) cannot be verified here either.
             nexus_client::local_agents::login_with(client_agent, &program, &probe_env, &cwd)
                 .map_or(Login::Unknown, |(login, _, _)| login)
@@ -382,7 +383,7 @@ pub fn native_choices_by_account(
         let entries = futures::future::join_all(
             agents
                 .into_iter()
-                .take(3)
+                .take(SessionAgent::ALL.len())
                 .map(|info| agent_choices(info, &gateway, &env, &profiles)),
         )
         .await;
@@ -400,7 +401,7 @@ pub async fn check_launch_payer(
     program: PathBuf,
     mut env: HashMap<String, String>,
 ) -> Result<()> {
-    if let Some(dir) = &request.account_dir
+    if let Some(dir) = crate::accounts::config_dir(request.account_dir.as_deref())
         && let Some(variable) = crate::accounts::account_variable(request.agent)
     {
         env.insert(variable.into(), dir.to_string_lossy().into_owned());
@@ -439,12 +440,16 @@ pub(crate) async fn check_spawn_payer(
     }
     let agent = agent.coding().ok_or("This agent cannot use direct provider billing.")?;
     crate::agent_launch::remove_mcp_grants(&mut env);
-    let login = tokio::task::spawn_blocking(move || {
-        nexus_client::local_agents::login_with(agent, &program, &env, &cwd)
-            .map_or(Login::Unknown, |(login, _, _)| login)
-    })
-    .await
-    .map_err(|_| "Could not verify this computer's provider sign-in.")?;
+    let checked =
+        nexus_task::spawn_blocking(move || nexus_client::local_agents::check_login(agent, &program, &env, &cwd))
+            .await
+            .map_err(|_| "Could not verify this computer's provider sign-in.")?;
+    // A check that gave no answer in time does not stop the start: the agent's own sign-in error says what is wrong.
+    let login = match checked {
+        Some(nexus_client::local_agents::LoginCheck::NoAnswer) => return Ok(()),
+        Some(nexus_client::local_agents::LoginCheck::Read(login)) => login,
+        None => Login::Unknown,
+    };
     if matches!(
         (payer, login),
         (BillingPayer::Plan, Login::Plan) | (BillingPayer::ApiKey, Login::ApiKey)
@@ -500,6 +505,63 @@ esac
             .map(|route| (route.payer, route.state))
             .collect();
         assert_eq!(direct_routes, [(BillingPayer::Plan, Availability::Usable)]);
+    }
+
+    /// Each agent the phone may start reaches its choices, and none is cut from the list.
+    #[tokio::test]
+    async fn every_agent_the_phone_may_start_reaches_its_choices() {
+        let offered: Vec<_> = SessionAgent::ALL
+            .into_iter()
+            .filter(|agent| super::super::phone_offers(*agent))
+            .collect();
+        assert!(offered.contains(&SessionAgent::Antigravity), "{offered:?}");
+        #[cfg(feature = "grok")]
+        assert!(offered.contains(&SessionAgent::Grok), "{offered:?}");
+        #[cfg(feature = "opencode")]
+        assert!(offered.contains(&SessionAgent::Opencode), "{offered:?}");
+        let infos = offered
+            .iter()
+            .map(|agent| AgentInfo {
+                agent: *agent,
+                path: None,
+                version: None,
+                models: None,
+                problem: None,
+            })
+            .collect();
+        // Gateway does not answer: each agent still lists, with its routes unavailable.
+        let client = nexus_client::Client::new(nexus_client::ClientOptions::new("http://127.0.0.1:9"));
+        let choices = native_choices_by_account(Some(client), infos, HashMap::new(), AccountProfiles::default())
+            .await
+            .expect("choices");
+        let listed: Vec<_> = choices.agents.iter().map(|choice| choice.agent).collect();
+        assert_eq!(listed, offered);
+    }
+
+    #[test]
+    fn model_choices_keep_every_distinct_codex_level() {
+        let levels = serde_json::json!([
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+            "low"
+        ]);
+        let raw = serde_json::json!({"data": [{"id": "openai/astra", "reasoning": {"efforts": levels}}]});
+        let catalog = catalog_models(SessionAgent::Codex, &raw, None);
+        assert_eq!(catalog[0].efforts.len(), 9);
+        assert_eq!(catalog[0].efforts.last(), Some(&Effort::Persistent));
+        let model = serde_json::from_value(serde_json::json!({"id": "astra", "name": "Astra", "efforts": levels}))
+            .expect("valid installed Codex model");
+        let installed = installed_models(SessionAgent::Codex, Some(&[model]));
+        assert_eq!(installed[0].efforts, catalog[0].efforts);
+        let other = catalog_models(SessionAgent::Claude, &raw, None);
+        assert!(!other[0].efforts.contains(&Effort::Persistent));
     }
 
     #[test]

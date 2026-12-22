@@ -67,6 +67,8 @@ pub mod bot_new;
 pub mod bots;
 /// A Code session's pull request page: not a page of Nexus UI, so it has no [`PageId`].
 pub mod pull_request;
+pub mod schedule_editor;
+mod trigger_sheet;
 
 mod agents;
 pub use agents::{CLAUDE_ROUTING, CODEX_ROUTING};
@@ -77,6 +79,7 @@ mod billing;
 mod catalog_browse;
 mod catalog_browse_view;
 mod cloud;
+mod cloud_personal;
 mod co_author;
 mod connectors;
 mod design_systems;
@@ -94,6 +97,8 @@ mod import_setup_install_view;
 mod import_setup_view;
 pub(crate) mod instructions;
 mod keep_awake;
+mod keep_awake_cloud;
+mod keep_awake_cloud_now;
 pub mod local_providers;
 mod local_sessions;
 mod mcp;
@@ -101,6 +106,7 @@ mod members;
 pub mod members_presence;
 mod outside_access;
 mod overview;
+pub mod plan_rows;
 mod policy;
 mod privacy;
 mod project_editor;
@@ -125,7 +131,7 @@ mod usage_export;
 mod worktrees;
 
 pub use agents::connect_on_open;
-pub use cloud::{CloudAccountSaved, GITHUB_ANCHOR as CLOUD_GITHUB_ANCHOR};
+pub use cloud::{CloudAccountSaved, CloudRevision, CloudSetupChanged, GITHUB_ANCHOR as CLOUD_GITHUB_ANCHOR};
 pub use connectors::{authorize_url, oauth_request, row_anchor, usable_accounts};
 #[cfg_attr(test, allow(unused_imports))] // The workspace calls it outside tests.
 pub use devices::register_this_computer;
@@ -184,6 +190,9 @@ pub struct DeviceCtx {
     pub code: Rc<dyn Fn(&App) -> CodeAccess>,
     /// The Overview first step opens Code with the current sign-in.
     pub new_code_session: Rc<dyn Fn(&mut Window, &mut App)>,
+    /// Runs a setup line's fix in this window with no account, so Install works signed out (`agents/computer_setup.rs`).
+    /// A signed-in page uses [`Ctx::fixer`].
+    pub device_fixer: Option<crate::setup::Fixer>,
 }
 
 /// A page that uses the signed-in account.
@@ -191,12 +200,16 @@ pub struct DeviceCtx {
 pub struct Ctx {
     pub device: DeviceCtx,
     pub gateway: crate::gateway::account::AccountGateway,
+    /// The account that opened this page. Only matching windows can use its cloud setup.
+    pub identity: Option<crate::gateway::identity::Identity>,
     /// The organization's segment in Nexus UI's URLs: its slug, else its id.
     pub org: String,
     pub org_name: String,
     pub email: String,
     /// Settings › Cloud's "Start a session": New session with Cloud picked.
     pub new_cloud_session: Rc<dyn Fn(&mut Window, &mut App)>,
+    /// Settings › Cloud's Codex "Use Team API instead": Codex sessions run on Team API, and New session opens on Cloud.
+    pub codex_team_api: Rc<dyn Fn(&mut Window, &mut App)>,
     /// The sidebar's presence poll as it stands now, for Settings › Members.
     pub team: Rc<dyn Fn(&App) -> members_presence::Team>,
     /// Open a teammate's shared sessions, by user id.
@@ -234,7 +247,19 @@ pub struct CodeAccess {
     /// Settings › Devices made or replaced the device key: session sync takes it up
     /// (`CodeRunner::device_key_changed`). None without a runner.
     pub device_key_changed: Option<Rc<dyn Fn()>>,
+    /// Settings › Devices' approval: this computer's session keys sealed for the device it approves
+    /// (`CodeRunner::approval_keys`). None without a runner.
+    pub approval_keys: Option<ApprovalKeysFn>,
 }
+
+/// [`CodeAccess::approval_keys`].
+pub type ApprovalKeysFn = Rc<
+    dyn Fn(
+        nexus_workbench::session_sync::ApprovalDevice,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<nexus_workbench::session_sync::ApprovalKeys>> + Send>,
+    >,
+>;
 
 impl Ctx {
     /// Open a Nexus UI page of the organization (`/app/<org>/<path>`) in the browser: for what is not drawn here.
@@ -442,7 +467,7 @@ impl PageExt for PageId {
                 |_, _, cx| Some(cloud::build_locked(cx)),
             ),
             Self::DesktopApp => Device(|_, ctx, window, cx| desktop_app::build(ctx, window, cx)),
-            Self::KeepAwake => Device(|_, ctx, window, cx| keep_awake::build(ctx, window, cx)),
+            Self::KeepAwake => Mixed(|_, device, account, window, cx| keep_awake::build(device, account, window, cx)),
             Self::LocalSessions => Device(|_, ctx, window, cx| local_sessions::build(ctx, window, cx)),
             Self::SharedMemory => Device(|_, ctx, _, cx| shared_memory::build(ctx, cx)),
             Self::Privacy => Mixed(|_, ctx, account, window, cx| privacy::build(ctx, account, window, cx)),

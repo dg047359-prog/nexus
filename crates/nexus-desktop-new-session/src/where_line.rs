@@ -4,7 +4,6 @@
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::h_flex;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use nexus_desktop_sessions::code::THIS_COMPUTER;
@@ -12,24 +11,33 @@ use nexus_desktop_ui::buttons::glyph;
 use nexus_desktop_ui::menu::MenuTrigger;
 use nexus_desktop_ui::motion;
 use nexus_desktop_ui::palette::Palette;
+use nexus_desktop_ui::tooltip::Tip as _;
 
-use crate::chips::{context_chip, where_chip};
+use crate::chips::{ChipMark, context_chip, hinted_chip, marked_chip};
+use crate::focus_hint::FocusHint;
 use crate::host::NewSessionHost;
 use crate::menus::{LaunchMenu, drop_for, menu_beside};
+use crate::place::RunPlace;
 use crate::section_chip::render_section_chip;
 
 /// What the where line shows, as the window works it out.
 pub struct WhereLook {
-    /// No project: the line reads "No project", "No branch" and the machine.
+    /// No project: the line reads "No project" and the machine. Nothing is cloned, so it shows no branch chip.
     pub plain: bool,
     /// The project chip's words.
     pub project: SharedString,
     /// The project chip keeps to 120 px.
     pub short_project: bool,
+    /// The project chip's mark and hover while Cloud checks the project can run there (`cloud_check.rs`): the ring,
+    /// or the alert and why. None: its folder icon, and its words as the hover.
+    pub project_mark: Option<(ChipMark, SharedString)>,
     /// The section chip, as its icon alone when `Some(true)`; none when the session has no section to pick.
     pub section: Option<bool>,
-    /// Where it runs: the machine chip's icon and name; none when the account has no machines.
-    pub machine: Option<(Lucide, SharedString)>,
+    /// Where it runs, for the machine chip; none when the account has no machines.
+    pub machine: Option<RunPlace>,
+    /// The machine chip's words while the session follows its project's default ("nexus's default"), over the
+    /// place's name.
+    pub default_label: Option<SharedString>,
     /// Machine chips show their icon alone.
     pub machine_icon_only: bool,
     /// Why this computer can't take the session now, shown as a quiet "this computer" label.
@@ -42,8 +50,8 @@ pub struct WhereLook {
     pub frosted: bool,
 }
 
-/// A chip and, while `menu` is open or leaving, its menu beside it.
-fn chip_with_menu<H: NewSessionHost>(
+/// [`chip_with_menu`] for a chip outside this line, such as the cloud's account chip.
+pub fn menu_chip<H: NewSessionHost>(
     host: &H,
     chip: Stateful<Div>,
     menu: LaunchMenu,
@@ -52,18 +60,55 @@ fn chip_with_menu<H: NewSessionHost>(
     palette: Palette,
     cx: &mut Context<H>,
 ) -> Div {
+    chip_with_menu(host, chip, None, menu, key, plain, palette, cx)
+}
+
+/// A chip and, while `menu` is open or leaving, its menu beside it. `focus` is the id and hint of a chip the keyboard
+/// reaches: Enter and Space open its menu.
+#[allow(clippy::too_many_arguments)]
+fn chip_with_menu<H: NewSessionHost>(
+    host: &H,
+    chip: Stateful<Div>,
+    focus: Option<(&'static str, SharedString)>,
+    menu: LaunchMenu,
+    key: &'static str,
+    plain: bool,
+    palette: Palette,
+    cx: &mut Context<H>,
+) -> Div {
     let open = host.launch_menu() == Some(menu);
     let side = host.menu_side().side();
+    let chip = chip.menu_trigger(
+        open,
+        cx,
+        move |this: &H| this.launch_menu() == Some(menu),
+        move |this: &mut H, window, cx| this.toggle_launch_menu(menu, window, cx),
+    );
+    let chip = match focus {
+        None => chip.into_any_element(),
+        Some((id, hint)) => {
+            let chip = chip.on_key_down(cx.listener(move |this: &mut H, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if !key.modifiers.modified() && matches!(key.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    this.toggle_launch_menu(menu, window, cx);
+                }
+            }));
+            FocusHint {
+                id,
+                chip,
+                hint,
+                open,
+                palette,
+            }
+            .into_any_element()
+        }
+    };
     // The frame shrinks with its chip, so a long name truncates and never runs under the right half.
     div()
         .relative()
         .min_w_0()
-        .child(chip.menu_trigger(
-            open,
-            cx,
-            move |this: &H| this.launch_menu() == Some(menu),
-            move |this: &mut H, window, cx| this.toggle_launch_menu(menu, window, cx),
-        ))
+        .child(chip)
         .when(open, |frame| frame.child(host.menu_side().measure_chip()))
         .when_some(motion::presence(key, open, cx), |frame, phase| {
             let body = host.launch_menu_body(menu, plain, palette, cx);
@@ -80,18 +125,32 @@ pub fn render_where_line<H: NewSessionHost>(host: &H, look: WhereLook, palette: 
     let frosted = look.frosted;
     let plain = look.plain;
 
-    let project_chip = context_chip(
-        "launch-project",
-        Lucide::Folder,
-        look.project.clone(),
-        Some(open == Some(LaunchMenu::Project)),
-        frosted,
-        palette,
-    )
+    let project_open = Some(open == Some(LaunchMenu::Project));
+    let project_chip = match look.project_mark {
+        None => context_chip(
+            "launch-project",
+            Lucide::Folder,
+            look.project.clone(),
+            project_open,
+            frosted,
+            palette,
+        ),
+        Some((mark, hint)) => marked_chip(
+            "launch-project",
+            mark,
+            look.project.clone(),
+            hint,
+            project_open,
+            frosted,
+            false,
+            palette,
+        ),
+    }
     .when(look.short_project, |chip| chip.max_w(px(120.)));
     let project_chip = chip_with_menu(
         host,
         project_chip,
+        None,
         LaunchMenu::Project,
         "launch-project-menu",
         plain,
@@ -101,22 +160,14 @@ pub fn render_where_line<H: NewSessionHost>(host: &H, look: WhereLook, palette: 
     let section_chip = look
         .section
         .map(|icon_only| render_section_chip(host, look.project.clone(), side, frosted, icon_only, palette, cx));
-    // No project: nothing is cloned, so there is no branch to pick.
-    let branch_chip = plain.then(|| {
-        context_chip(
-            "launch-branch",
-            Lucide::GitBranch,
-            "No branch".into(),
-            None,
-            frosted,
-            palette,
-        )
-    });
-    let machine_chip = look.machine.map(|(icon, name)| {
-        let chip = where_chip(
+    let default_label = look.default_label;
+    let machine_chip = look.machine.map(|place| {
+        let hint = place.full_name();
+        let chip = hinted_chip(
             "launch-machine",
-            icon,
-            name,
+            place.icon(),
+            default_label.unwrap_or_else(|| place.name()),
+            hint.clone(),
             Some(open == Some(LaunchMenu::Machine)),
             frosted,
             look.machine_icon_only,
@@ -125,6 +176,7 @@ pub fn render_where_line<H: NewSessionHost>(host: &H, look: WhereLook, palette: 
         chip_with_menu(
             host,
             chip,
+            Some(("launch-machine", hint)),
             LaunchMenu::Machine,
             "launch-machine-menu",
             plain,
@@ -144,6 +196,7 @@ pub fn render_where_line<H: NewSessionHost>(host: &H, look: WhereLook, palette: 
         chip_with_menu(
             host,
             chip,
+            None,
             LaunchMenu::Workspace,
             "launch-workspace-menu",
             plain,
@@ -162,7 +215,6 @@ pub fn render_where_line<H: NewSessionHost>(host: &H, look: WhereLook, palette: 
         // What and where sit together; the workspace follows.
         .child(project_chip)
         .children(section_chip)
-        .children(branch_chip)
         .children(machine_chip)
         .when_some(look.control_reason, |row, reason| {
             row.child(
@@ -182,7 +234,7 @@ pub fn render_where_line<H: NewSessionHost>(host: &H, look: WhereLook, palette: 
                     .text_size(px(13.))
                     .text_color(palette.faint)
                     .aria_label(reason)
-                    .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx))
+                    .tip_disabled(reason)
                     .child(glyph(Lucide::Laptop, palette.faint).size(px(14.)))
                     .when(!icon_only, |label| label.child(THIS_COMPUTER)),
             )

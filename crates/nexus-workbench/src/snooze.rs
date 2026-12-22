@@ -16,36 +16,35 @@
 //! subsessions, a wake-up, background work or CI. The watch adds the pull request side: none of the session's or its
 //! subsessions' pull requests is open, and the agent had a turn to react to a merge the watch told it of.
 
-use serde::{Deserialize, Serialize};
-
 use crate::event::ThreadSummary;
 
-/// Where the session stands, aside from the active list. Every field is stored; an active session writes none of
-/// them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Aside {
-    /// Snoozed until this time (ms since the epoch). A time in the past is awake.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snoozed_until: Option<i64>,
-    /// When its pull request's merge settled it; None while it is in the active list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settled_at: Option<i64>,
-    /// The pull request whose merge settled it. Kept after the session comes back: that merge does not settle it again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settled_by: Option<u64>,
-    /// The person opted out: a merge never settles it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub keep_listed: bool,
-    /// A subsession only: the head of its branch whose merge into its parent's branch archived it
-    /// (`linked/merged.rs`). Kept after the person restores it: no merge archives it again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merged_head: Option<String>,
-}
+pub use nexus_session_types::snooze::Aside;
 
 /// Whether the session is snoozed at `now`.
 pub fn snoozed(summary: &ThreadSummary, now: i64) -> bool {
     summary.aside.snoozed_until.is_some_and(|until| until > now)
+}
+
+/// Why a dormant session takes no message from an agent: it is archived or settled ([`ThreadSummary::dormant`]).
+pub(crate) const ARCHIVED_REFUSAL: &str = "That session is archived, so it takes no messages. Bring it back with the \
+                                           app action session.restore, then message it.";
+pub(crate) const SETTLED_REFUSAL: &str = "That session is settled, so it takes no messages. Bring it back with the \
+                                          app action session.restore, then message it.";
+
+/// Why `summary`'s session takes no message or automatic turn: None while it is active.
+pub(crate) fn dormant_refusal(summary: &ThreadSummary) -> Option<&'static str> {
+    if summary.archived {
+        Some(ARCHIVED_REFUSAL)
+    } else if summary.aside.settled_at.is_some() {
+        Some(SETTLED_REFUSAL)
+    } else {
+        None
+    }
+}
+
+/// Whether `start`'s error is a dormant session's refusal.
+pub(crate) fn is_dormant_refusal(error: &str) -> bool {
+    error == ARCHIVED_REFUSAL || error == SETTLED_REFUSAL
 }
 
 /// Whether the merge of pull request `number` settles the session: not busy, not archived, not settled yet, not opted
@@ -60,14 +59,14 @@ pub fn settles(summary: &ThreadSummary, number: u64) -> bool {
 }
 
 /// Whether the session still has work it committed to, from its live fields: a wait on its subsessions, their unread
-/// results, background work, a wake-up it set, or a start choice the person has not answered. An orchestrator is idle
-/// while it waits on these, so idle alone does not mean done.
+/// results, background work it waits on, a wake-up it set, or a start choice the person has not answered. An orchestrator is idle
+/// while it waits on these, so idle alone does not mean done. A command that only runs, such as a dev server, holds
+/// nothing: the list puts what the agent waits on first, so the cap (`BACKGROUND_LISTED`) never hides it.
 pub fn committed(summary: &ThreadSummary) -> bool {
     !summary.waits_on.is_empty()
         || summary.pending_results > 0
         || summary.in_background
-        || summary.background_total > 0
-        || !summary.background.is_empty()
+        || summary.background.iter().any(|work| work.waits)
         || summary.wake.is_some()
         || !summary.start_choices.is_empty()
 }
@@ -239,16 +238,16 @@ mod tests {
         let idle = summary();
         assert!(free(&idle, &[]), "nothing left: free");
         type Case = (&'static str, fn(&mut ThreadSummary));
-        let cases: [Case; 6] = [
+        let cases: [Case; 5] = [
             ("a wait on subsessions", |t| t.waits_on = vec!["t_2".into()]),
             ("unread results", |t| t.pending_results = 1),
             ("a background hold", |t| t.in_background = true),
-            ("background work counted", |t| t.background_total = 2),
             ("background work listed", |t| {
                 t.background = vec![crate::event::BackgroundWork {
                     kind: crate::event::BackgroundKind::Agent,
                     title: "CI".into(),
                     started_at: None,
+                    waits: true,
                 }]
             }),
             ("a wake-up", |t| {
@@ -265,6 +264,15 @@ mod tests {
             assert!(committed(&thread), "{what}");
             assert!(!free(&thread, &[]), "{what} keeps it");
         }
+        let mut server = summary();
+        server.background_total = 1;
+        server.background = vec![crate::event::BackgroundWork {
+            kind: crate::event::BackgroundKind::Shell,
+            title: "npm run dev".into(),
+            started_at: None,
+            waits: false,
+        }];
+        assert!(free(&server, &[]), "a server only runs: it keeps nothing");
     }
 
     #[test]

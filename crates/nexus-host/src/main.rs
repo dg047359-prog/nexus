@@ -1,4 +1,4 @@
-//! `nexus-host serve | login | pair | status | proxy | stop | service | git-credential | version`. The desktop app
+//! `nexus-host serve | login | status | proxy | stop | service | git-credential | version`. The desktop app
 //! starts `serve` over SSH and reads where it listens from its first line; a person runs `login` once (or the app runs
 //! it for them and shows the code). The app reaches a running host through `ssh <server> nexus-host proxy` (the socket's
 //! bytes on standard input and output), and `stop` is the first step of its "Update now". `local` is the desktop app's
@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 /// Where `login` signs in when no Gateway is named and none was used before: the desktop app's default.
 const DEFAULT_GATEWAY: &str = "https://api.nexus.inc";
 
+/// Whether session sync and Remote control run in this build: `pair` and `remote-control` only say they were removed.
+const SYNC: bool = nexus_workbench::session_sync::AVAILABLE;
+
 const USAGE: &str = "Usage: nexus-host <command>
 
   serve [--port <n>]       Run the host. It listens on ~/.nexus/host/run/host.sock, or on
@@ -25,17 +28,6 @@ const USAGE: &str = "Usage: nexus-host <command>
                            --pair, also pair it: Nexus Desktop then lists it and reaches it
                            through Nexus, with no SSH. Open the link, or scan its QR code.
                            A paired machine stays paired when it signs in again.
-  pair [--approver-code <code>] [--org-key-fingerprint <fingerprint>]
-                           Pair this machine as one of your trusted devices, so its
-                           sessions sync, encrypted, to Nexus UI. A trusted device
-                           approves it in Settings › Devices by the code it prints.
-                           Then confirm the approver's code: asked on a terminal, or
-                           given with --approver-code. Sync runs when the host runs
-                           with NEXUS_HOST_SESSION_SYNC=1.
-                           --org-key-fingerprint confirms your org's recovery key:
-                           the fingerprint computed from your vault on your
-                           admin's own machine. Until then, this machine
-                           locks nothing for that key.
   status [--json]          Version, sign-in and running sessions.
   proxy                    Connect standard input and output to the running host's socket
                            (or port): how the desktop app reaches it over SSH.
@@ -83,7 +75,13 @@ fn main() {
     let result = match command {
         "serve" => runtime.block_on(serve(&args)),
         "login" => runtime.block_on(login(&args)),
-        "pair" => runtime.block_on(pair(&args)),
+        "pair" if SYNC => runtime.block_on(pair(&args)),
+        "remote-control" if SYNC => runtime.block_on(nexus_host::remote_control::command(&args)),
+        // Removed: one line, and success, so a script that still runs them goes on.
+        "pair" | "remote-control" => {
+            println!("{}", nexus_workbench::session_sync::REMOVED);
+            Ok(())
+        }
         "status" => runtime.block_on(status(&args)),
         "proxy" => runtime.block_on(proxy()),
         "stop" => runtime.block_on(stop()),
@@ -117,9 +115,19 @@ fn main() {
         }
         _ => fail(USAGE),
     };
+    end(runtime);
     if let Err(error) = result {
         fail(&error);
     }
+}
+
+/// How long the process waits for blocking work once its command is over.
+const LAST_WORK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Ends the runtime. Dropping it would wait for every blocking task, and one that never ends (a read on a pipe nobody
+/// closes) would keep a stopped host's process beside the next host's.
+fn end(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_timeout(LAST_WORK);
 }
 
 fn fail(message: &str) -> ! {
@@ -128,6 +136,7 @@ fn fail(message: &str) -> ! {
 }
 
 async fn serve(args: &[String]) -> Result<(), String> {
+    #[cfg(unix)]
     if nix::unistd::geteuid().is_root() {
         eprintln!(
             "nexus-host: running as root. Agents get the same power as the host's user: run it as your own user instead."
@@ -138,31 +147,47 @@ async fn serve(args: &[String]) -> Result<(), String> {
         None => Listen::Socket,
     };
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::hangup()),
-        ) else {
-            return;
-        };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
-            _ = hup.recv() => {}
+    nexus_task::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::interrupt()),
+                signal(SignalKind::hangup()),
+            ) else {
+                return;
+            };
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+                _ = hup.recv() => {}
+            }
         }
+        // Windows has no SIGTERM: Ctrl+C (or Ctrl+Break) in the host's console stops it.
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
         let _ = stop.send(true);
     });
     let home = home();
     // The server's own logins and their limits: Auto and rotation on this server read them.
     nexus_host::local::set_plans(nexus_host::gateway::host_plans(Shell::Login));
-    nexus_host::serve(
-        Paths::from_env(&home),
+    let paths = Paths::from_env(&home);
+    let kept = paths.clone();
+    #[cfg(not(target_os = "linux"))]
+    let _ = &kept;
+    let served = nexus_host::serve_locked(
+        nexus_host::Mode::Server,
+        paths,
         home,
         listen,
         stopped,
         Shell::Login,
+        || {
+            // A host whose folder was replaced under it stops serving beside this one (#2180).
+            #[cfg(target_os = "linux")]
+            nexus_host::one_host::end_replaced_hosts(&kept.dir, &kept.lock());
+        },
         |listening| {
             // The first line is for the app's bootstrap script: where to point the tunnel.
             match listening {
@@ -171,7 +196,64 @@ async fn serve(args: &[String]) -> Result<(), String> {
             }
         },
     )
-    .await
+    .await;
+    match served {
+        // A unit that restarts on failure would start this host again every few seconds while the other one serves.
+        #[cfg(target_os = "linux")]
+        Err(error)
+            if error == nexus_host::files::ALREADY_RUNNING
+                && nexus_host::one_host::started_by_systemd()
+                && another_serves(&kept).await =>
+        {
+            eprintln!("nexus-host: {error} It serves, so this start ends without an error.");
+            Ok(())
+        }
+        served => served,
+    }
+}
+
+/// How long a host that systemd started waits for the host that holds the lock to answer.
+#[cfg(target_os = "linux")]
+const HOLDER_ANSWER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether another host holds the lock and answers on its socket: the same process, on the same lock file, before and
+/// after it answers. A host that holds the lock but fails before it listens lets go of the lock, and this says no, so
+/// systemd tries again.
+#[cfg(target_os = "linux")]
+async fn another_serves(paths: &Paths) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < HOLDER_ANSWER {
+        let Some(holder) = nexus_host::one_host::holder(&paths.lock()) else {
+            return false;
+        };
+        if let Ok(true) = tokio::time::timeout(LIVE_STATUS_TIMEOUT, answers(paths, holder.0)).await {
+            return nexus_host::one_host::holder(&paths.lock()) == Some(holder);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    false
+}
+
+/// Whether the process `pid` answers `host_status` on the host's socket: the socket's peer is that process. A host on a
+/// port cannot be told apart from another process on that port, so it never counts.
+#[cfg(target_os = "linux")]
+async fn answers(paths: &Paths, pid: i32) -> bool {
+    if paths.port().exists() {
+        return false;
+    }
+    let Ok(stream) = nexus_host::client::open_socket(&paths.socket()).await else {
+        return false;
+    };
+    if stream.peer_cred().ok().and_then(|peer| peer.pid()) != Some(pid) {
+        return false;
+    }
+    let Ok(token) = std::fs::read_to_string(paths.token()) else {
+        return false;
+    };
+    let Ok(mut connection) = nexus_host::client::connect(stream, token.trim()).await else {
+        return false;
+    };
+    connection.call("host_status", Value::Null).await.0.is_ok()
 }
 
 async fn login(args: &[String]) -> Result<(), String> {
@@ -206,6 +288,10 @@ async fn login(args: &[String]) -> Result<(), String> {
     let grant = nexus_client::device::wait(&client, &code, || false)
         .await
         .map_err(|e| e.to_string())?;
+    // Signing in again signs the last account out of Remote control, while its token still works.
+    if SYNC && let Some(old) = &saved {
+        nexus_host::remote_control::sign_out(&paths, old).await;
+    }
     let credentials = Credentials {
         gateway,
         token: grant.token.clone(),
@@ -213,6 +299,7 @@ async fn login(args: &[String]) -> Result<(), String> {
         label,
     };
     credentials.save(&paths.credentials())?;
+    nexus_host::remote_control::mark_signed_in(&paths, nexus_workbench::now_ms())?;
     println!(
         "Signed in to {}.",
         credentials.org.as_deref().unwrap_or("your organization")
@@ -285,6 +372,7 @@ async fn pair(args: &[String]) -> Result<(), String> {
         &mut |line: &str| println!("{line}"),
     )
     .await?;
+    nexus_host::remote_control::after_pair(&paths).await;
     if !session_sync::enabled() {
         println!("Session sync starts when the host runs with {SWITCH}=1.");
     } else if Lock::held(&paths.lock()) {
@@ -381,7 +469,7 @@ async fn proxy() -> Result<(), String> {
             .map_err(|e| format!("Could not reach the Nexus host: {e}"))?;
         tokio::io::copy_bidirectional(&mut stdio, &mut stream).await
     } else {
-        let mut stream = tokio::net::UnixStream::connect(paths.socket())
+        let mut stream = nexus_host::client::open_socket(&paths.socket())
             .await
             .map_err(|e| format!("Could not reach the Nexus host: {e}"))?;
         tokio::io::copy_bidirectional(&mut stdio, &mut stream).await
@@ -393,6 +481,7 @@ async fn proxy() -> Result<(), String> {
 
 /// Sends the running host SIGTERM (it stops its agents as quitting the app does) and waits up to a minute for it to
 /// let go of its lock.
+#[cfg(unix)]
 async fn stop() -> Result<(), String> {
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
@@ -425,8 +514,21 @@ async fn stop() -> Result<(), String> {
     Err(format!("The Nexus host ({pid}) did not stop within a minute."))
 }
 
+/// Windows has no SIGTERM to stop a host with yet: it stops with Ctrl+C in its console.
+#[cfg(not(unix))]
+async fn stop() -> Result<(), String> {
+    Err("`nexus-host stop` needs Linux or macOS. Stop the host with Ctrl+C in its console.".into())
+}
+
+/// The boot service is a systemd unit or a launchd agent: Linux and macOS only.
+#[cfg(not(unix))]
+async fn service(_args: &[String]) -> Result<(), String> {
+    Err("`nexus-host service` needs Linux (systemd) or macOS (launchd).".into())
+}
+
 /// `service install | uninstall | status [--json]` (src/service.rs). `install` stops a host the service does not run,
 /// so only one host holds the root; the service then starts it again.
+#[cfg(unix)]
 async fn service(args: &[String]) -> Result<(), String> {
     use nexus_host::service::{Service, describe};
     let home = home();
@@ -488,10 +590,38 @@ async fn live_status(paths: &Paths) -> Result<Value, String> {
         let mut connection = nexus_host::client::connect(stream, token).await?;
         connection.call("host_status", Value::Null).await.0
     } else {
-        let stream = tokio::net::UnixStream::connect(paths.socket())
+        let stream = nexus_host::client::open_socket(&paths.socket())
             .await
             .map_err(|e| e.to_string())?;
         let mut connection = nexus_host::client::connect(stream, token).await?;
         connection.call("host_status", Value::Null).await.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_task::SpawnBoxed;
+
+    #[test]
+    fn a_blocking_task_that_never_ends_does_not_keep_the_process() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel();
+        runtime.spawn_blocking_boxed(move || {
+            let _ = started.send(());
+            let _ = stuck.recv();
+        });
+        assert!(running.recv().is_ok());
+        let (ended, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            end(runtime);
+            let _ = ended.send(());
+        });
+        assert!(waited.recv_timeout(LAST_WORK * 3).is_ok(), "the process waits for it");
+        drop(release);
     }
 }

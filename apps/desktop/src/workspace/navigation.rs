@@ -172,13 +172,41 @@ impl Workspace {
     /// between two pages or two Settings sections keeps what the caller just built. The kept Assistant page learns
     /// whether the person looks at it (`assistant.rs`).
     pub(super) fn set_view(&mut self, next: View, cx: &mut Context<Self>) {
+        // A rewrite of a message held behind one on its way ends with its view, and its hold lets the queue go. The
+        // machine may have answered meanwhile, so no event is coming: the next held message goes now
+        // (`outgoing.rs`).
+        let held = match &self.view {
+            View::Code(view)
+                if view
+                    .dock
+                    .queued_edit
+                    .as_ref()
+                    .and_then(|edit| edit.waiting())
+                    .map(|(_, place)| place)
+                    == Some(super::queued_edit::WaitingPlace::Machine) =>
+            {
+                Some(view.id.clone())
+            }
+            _ => None,
+        };
+        // Menus and popovers retain Board. Only actual navigation leaves the conversation.
+        self.org_scope.board_active = false;
         self.view = next;
+        crate::windows::acp_review::route_changed(cx);
+        if let Some(session) = held {
+            self.flush_held_outgoing(&session, cx);
+        }
         // A voice call ends with its view: New session's, or its session's (`session_voice.rs`).
         let open = super::session_voice::place_of(&self.view);
         self.code_state.voice.end_unless(open.as_ref(), cx);
         // Leaving New session forgets the section its "+" named: a session started later goes to its project.
         if !matches!(self.view, View::NewCode) {
             self.groups.section_pending = None;
+        }
+        // A session opened is the one picked in the sidebar: the project just made stops being picked, so its head is
+        // not filled as well (`sidebar.rs`).
+        if matches!(self.view, View::Code(_)) && self.org_scope.projects_mode.read(cx).made().is_some() {
+            self.org_scope.projects_mode.update(cx, |mode, _| mode.set_made(None));
         }
         self.tell_assistant_viewing(cx);
         if !matches!(self.view, View::Page(_)) {
@@ -505,7 +533,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Open `place` as a visit would: back and forward, and the launch's last place.
+    /// Open `place` as a visit would: back and forward.
     pub(super) fn open_place(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         if !self.navigation_allowed() {
             return;

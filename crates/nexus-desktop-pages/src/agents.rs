@@ -8,6 +8,7 @@
 
 mod accounts;
 mod checklist;
+mod cloud_card;
 mod computer_setup;
 mod opencode_reads;
 mod plans_off;
@@ -17,7 +18,6 @@ mod sign_in_card;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -25,6 +25,7 @@ use nexus_client::agent_setup::{self, SetupOptions, SetupStep};
 use nexus_client::agents::Route;
 use nexus_client::local_agents::update::{self, UpdateCommand, UpdatePlan};
 use nexus_client::local_agents::{LocalAgent, Login};
+use nexus_desktop_ui::tooltip::Tip as _;
 use nexus_workbench::allowance;
 use nexus_workbench::event::SessionAgent;
 use nexus_workbench::plans::PlanUsage;
@@ -65,7 +66,16 @@ pub fn build(ctx: DeviceCtx, account: Option<Ctx>, window: &mut Window, cx: &mut
     let read_permissions = cx.new(read_permissions::ReadPermissions::new);
     let opencode_reads = cx.new(|cx| opencode_reads::OpencodeReads::new(ctx.clone(), cx));
     let view = cx.new(|cx| {
-        cx.observe(&plans, |_, _, cx| cx.notify()).detach();
+        cx.observe(&plans, |page: &mut AgentsPage, plans, cx| {
+            let busy = plans.read(cx).busy;
+            // The steps read this computer's sign-in: read it again when an attempt ends, not on the next visit.
+            if sign_in_ended(page.plans_busy, busy) {
+                page.check_computer(cx);
+            }
+            page.plans_busy = busy;
+            cx.notify();
+        })
+        .detach();
         // A sign-in finished in a terminal: read it when the window comes back to the front.
         cx.observe_window_activation(window, |page: &mut AgentsPage, window, cx| {
             if window.is_window_active() {
@@ -95,6 +105,7 @@ pub fn build(ctx: DeviceCtx, account: Option<Ctx>, window: &mut Window, cx: &mut
             plans_refused: Vec::new(),
             copied: None,
             plans,
+            plans_busy: false,
             menu: None,
             updating: None,
             update_error: None,
@@ -345,6 +356,11 @@ fn computer_line(entry: &AgentEntry, local: Option<&LocalAgent>) -> (String, Hea
 /// What a new session of the agent finds on this computer. `local` reads only the agent's own folder (`~/.claude`,
 /// `~/.codex`), but a new session starts on the Active account, which has a folder of its own. So when the plan
 /// accounts check found a signed-in plan for new sessions (`allowance::plan_for`), that login counts.
+/// A sign-in attempt ended: the plans were busy and are not.
+fn sign_in_ended(was_busy: bool, busy: bool) -> bool {
+    was_busy && !busy
+}
+
 fn session_local(local: Option<&LocalAgent>, plans: &[PlanUsage]) -> Option<LocalAgent> {
     let mut local = local?.clone();
     let Some(agent) = plan_agent(&local.agent)
@@ -410,6 +426,8 @@ struct AgentsPage {
     copied: Option<String>,
     /// The plan accounts on this computer.
     plans: Entity<Plans>,
+    /// Whether a sign-in was running when the plans last changed: its end checks this computer again.
+    plans_busy: bool,
     /// The account row whose "…" menu is open, by its fold key.
     menu: Option<String>,
     /// The sign-in card's private field for the code Claude's browser may show.
@@ -911,7 +929,7 @@ impl AgentsPage {
                 cx,
             ));
         }
-        // Every agent's section is a place a setup line opens ("Coding agents ›"). Claude's and Codex's anchors are
+        // Every agent's section is a place a setup line opens ("Agents and plans ›"). Claude's and Codex's anchors are
         // `CLAUDE_ROUTING` and `CODEX_ROUTING`.
         let anchor = SessionAgent::parse(&entry.agent).map(crate::setup::agent::anchor);
         match anchor {
@@ -1046,7 +1064,7 @@ impl AgentsPage {
             )
             .child(ui::group(rows, palette))
             .child(ui::footnote(
-                "The steps update when you open this page again or press the refresh button.",
+                "The steps update when a sign-in ends, and when you press the refresh button.",
                 palette,
             ));
         if has_recipe(&entry.agent)
@@ -1099,8 +1117,7 @@ impl AgentsPage {
             .size(px(ui::CONTROL_HEIGHT))
             .justify_center()
             .opacity(0.5)
-            .aria_label("Checking")
-            .tooltip(|window, cx| Tooltip::new("Checking…").build(window, cx))
+            .tip_status("Checking…")
             .child(icon)
             .into_any_element()
     }
@@ -1203,9 +1220,17 @@ mod tests {
     use super::{
         Health, LocalAgent, Login, PlanUsage, Route, SessionAgent, SetupOptions, Value, agent_setup,
         checklist_provider, computer_line, from_label, heading_status, pays_line, plan_locked, read_access,
-        route_button, session_local,
+        route_button, session_local, sign_in_ended,
     };
     use nexus_client::agent_setup::SetupStep;
+
+    #[test]
+    fn the_steps_are_read_again_when_a_sign_in_attempt_ends_and_not_while_it_runs() {
+        assert!(sign_in_ended(true, false));
+        assert!(!sign_in_ended(true, true));
+        assert!(!sign_in_ended(false, false));
+        assert!(!sign_in_ended(false, true));
+    }
 
     #[test]
     fn checklist_offers_browser_login_only_for_incomplete_managed_plan_steps() {
